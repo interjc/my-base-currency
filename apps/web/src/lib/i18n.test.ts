@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import {
   DEFAULT_LOCALE,
+  LOCALES,
+  MESSAGES,
   detectSystemLocale,
   parseLocale,
   readStoredLocale,
@@ -49,6 +51,14 @@ describe("detectSystemLocale", () => {
 });
 
 describe("translate", () => {
+  it.each(LOCALES)("provides every calculator message in %s", (locale) => {
+    expect(Object.keys(MESSAGES[locale]).sort()).toEqual(Object.keys(MESSAGES[DEFAULT_LOCALE]).sort());
+    expect(Object.values(MESSAGES[locale]).every((message) => message.trim() !== "")).toBe(true);
+    expect(translate(locale, "resultAnnouncementMultiple", {
+      amount: "100", input: "USD", result: "700", currency: "CNY", count: "3",
+    })).not.toMatch(/\{\w+\}/);
+  });
+
   it("interpolates variables for the active locale", () => {
     expect(translate("en", "sourceNoteReady", { time: "May 1, 09:00" })).toBe(
       " · updated May 1, 09:00 · estimates only",

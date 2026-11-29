@@ -1,4 +1,6 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
+
+const preferencesKey = "base-money.preferences.v1";
 
 const ratePayload = {
   baseCode: "USD",
@@ -13,19 +15,19 @@ const ratePayload = {
   },
   sourceUpdatedAt: 1_800_000_000,
   sourceNextUpdateAt: 1_800_003_600,
-  cachedAt: 1_800_000_000_000,
   cacheStatus: "hit",
 };
 
+function readPreferences(page: Page): Promise<string | null> {
+  return page.evaluate((key) => localStorage.getItem(key), preferencesKey);
+}
+
 test.beforeEach(async ({ page }) => {
   await page.route("**/api/rates", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify(ratePayload),
-    });
+    await route.fulfill({ json: { ...ratePayload, cachedAt: Date.now() } });
   });
   await page.goto("/");
+  await expect(page.locator("[data-result-value]")).toBeVisible();
 });
 
 test("puts rate freshness into the footer and hides the currency hint", async ({ page }) => {
@@ -48,6 +50,10 @@ test("converts USD into the default CNY home currency", async ({ page }) => {
   const result = page.locator('[data-currency="CNY"] [data-result-value]');
   await expect(result).toHaveAttribute("data-raw-value", "70");
   await expect(page.getByText("1 USD ≈ 7 CNY")).toBeVisible();
+  const fallback = page.locator('#result-list [data-currency="CNY"]');
+  await expect(fallback).toHaveAttribute("data-default", "true");
+  await expect(fallback.locator(".result-code")).toHaveText("CNY 人民币");
+  await expect(fallback.getByRole("button")).toHaveCount(0);
 
   await page.getByRole("button", { name: "清空金额" }).click();
   await expect(amountInput).toHaveValue("");
@@ -55,22 +61,50 @@ test("converts USD into the default CNY home currency", async ({ page }) => {
   await expect(page.getByRole("button", { name: "清空金额" })).toBeDisabled();
 });
 
+test("distinguishes grouped, decimal-comma, and malformed amounts", async ({ page }) => {
+  const amount = page.locator("#amount");
+  const result = page.locator('[data-currency="CNY"] [data-result-value]');
+  await amount.fill("1,299");
+  await expect(result).toHaveAttribute("data-raw-value", "9093");
+  await amount.fill("64,5");
+  await expect(result).toHaveAttribute("data-raw-value", "451.5");
+  await expect(page.locator("#result-announcer")).toHaveText("64.5 USD 约等于 ¥451.50（人民币）");
+
+  await amount.fill("12 34");
+  await amount.blur();
+  await expect(amount).toHaveAttribute("aria-invalid", "true");
+  await expect(page.locator("#amount-error")).toContainText("请输入一个非负金额");
+  await expect(page.locator("#result-announcer")).toBeEmpty();
+  await expect(result).toHaveText("—");
+
+  await amount.fill("12\n99");
+  await expect(amount).toHaveValue("12 99");
+  await expect(result).toHaveText("—");
+  await amount.fill("1000000000000001");
+  await amount.blur();
+  await expect(page.locator("#amount-error")).toContainText("金额不能超过");
+  await amount.fill("12 345");
+  await expect(amount).not.toHaveAttribute("aria-invalid", "true");
+  await expect(result).toHaveAttribute("data-raw-value", "86415");
+});
+
 test("shrinks or wraps a long amount so it stays inside the field", async ({ page }) => {
   const amountInput = page.getByLabel("金额", { exact: true });
-  await amountInput.fill("123456789012345678901234");
+  await amountInput.fill(`0.${"1234567890".repeat(7)}`);
 
-  const overflow = await page.evaluate(() => {
+  const fieldSize = await page.evaluate(() => {
     const field = document.querySelector("#amount");
     const control = document.querySelector(".amount-control");
     if (!(field instanceof HTMLElement) || !(control instanceof HTMLElement)) {
-      return true;
+      throw new Error("Amount control is missing");
     }
-    return (
-      field.scrollWidth > field.clientWidth + 2
-      || control.scrollWidth > control.clientWidth + 2
-    );
+    return {
+      overflow: field.scrollWidth > field.clientWidth + 2 || control.scrollWidth > control.clientWidth + 2,
+      fontSize: Number.parseFloat(getComputedStyle(field).fontSize),
+    };
   });
-  expect(overflow).toBe(false);
+  expect(fieldSize.overflow).toBe(false);
+  expect(fieldSize.fontSize).toBeGreaterThanOrEqual(16);
   await expect(page.locator('[data-currency="CNY"] [data-result-value]')).not.toHaveText("—");
 });
 
@@ -91,13 +125,19 @@ test("adds and removes home currencies from the result list", async ({ page }) =
   await expect(page.getByRole("button", { name: "添加本位币" })).toBeVisible();
 
   await page.getByRole("button", { name: "添加本位币" }).click();
+  const search = page.locator("#add-currency-search");
+  await search.fill("JPY");
+  await search.press("Enter");
+  await expect(page.locator("#add-currency-dialog")).toBeVisible();
   await page.locator('.add-currency-choice[data-currency="JPY"]').click();
+  await expect(page.locator('[data-pin-currency="JPY"]')).toBeFocused();
   await expect(page.locator('#result-list [data-currency="JPY"]')).toBeVisible();
   await expect(page.locator('#result-list [data-currency="CNY"]')).toBeVisible();
 
   const yenCard = page.locator('#result-list [data-currency="JPY"]');
   await yenCard.hover();
   await yenCard.getByRole("button", { name: "删除 JPY" }).click();
+  await expect(page.locator('[data-remove-currency="CNY"]')).toBeFocused();
   await expect(page.locator('#result-list [data-currency="JPY"]')).toHaveCount(0);
   await expect(page.locator('#result-list [data-currency="CNY"]')).toBeVisible();
 
@@ -118,6 +158,7 @@ test("pins a home currency to the top and remembers the order", async ({ page })
   const yenCard = page.locator('#result-list [data-currency="JPY"]');
   await yenCard.hover();
   await yenCard.getByRole("button", { name: "置顶 JPY" }).click();
+  await expect(page.locator('[data-pin-currency="JPY"]')).toBeFocused();
   await expect(page.locator("#result-list li").first()).toHaveAttribute("data-currency", "JPY");
 
   await page.reload();
@@ -130,10 +171,13 @@ test("pins a home currency to the top and remembers the order", async ({ page })
 
 test("hides the add control once five home currencies are selected", async ({ page }) => {
   await page.getByRole("button", { name: "设置" }).click();
-  for (const code of ["CNY", "JPY", "EUR", "GBP", "AUD"]) {
+  for (const code of ["CNY", "JPY", "EUR", "GBP"]) {
     await page.locator(`.currency-choice[data-currency="${code}"] input`).check();
   }
   await page.getByRole("button", { name: "保存设置" }).click();
+  await page.getByRole("button", { name: "添加本位币" }).click();
+  await page.locator('.add-currency-choice[data-currency="AUD"]').click();
+  await expect(page.locator('[data-pin-currency="AUD"]')).toBeFocused();
   await expect(page.getByRole("button", { name: "添加本位币" })).toBeHidden();
 });
 
@@ -152,11 +196,174 @@ test("saves a default input and multiple target currencies", async ({ page }) =>
     "data-raw-value",
     "1500",
   );
+  await expect(page.locator('[data-currency="JPY"] [data-result-value]')).toHaveText("¥1,500");
   await expect(page.locator('#result-list [data-currency="GBP"]')).toBeVisible();
 
   await page.reload();
   await expect(page.getByLabel("这次使用的币种")).toHaveValue("EUR");
   await expect(page.locator('[data-currency="JPY"]')).toBeVisible();
+});
+
+test("keeps settings search and restore defaults within the draft until Save", async ({ page }) => {
+  const settings = page.locator("#settings-dialog");
+  const trigger = page.locator("#open-settings");
+  const select = page.locator("#default-input-currency");
+  const yen = settings.locator('.currency-choice[data-currency="JPY"] input');
+
+  await trigger.click();
+  await select.selectOption("EUR");
+  await yen.check();
+  await page.locator("#save-settings").click();
+  const saved = await readPreferences(page);
+
+  await trigger.click();
+  await settings.getByRole("searchbox").fill("JPY");
+  await settings.getByRole("searchbox").press("Enter");
+  await expect(settings).toBeVisible();
+  await page.locator("#reset-settings").click();
+  await expect(settings).toBeVisible();
+  await expect(select).toHaveValue("USD");
+  await expect(yen).not.toBeChecked();
+  expect(await readPreferences(page)).toBe(saved);
+
+  await page.locator("#cancel-settings").click();
+  await trigger.click();
+  await expect(select).toHaveValue("EUR");
+  await expect(yen).toBeChecked();
+  await page.locator("#reset-settings").click();
+  await page.locator("#save-settings").press("Enter");
+  await expect(settings).toBeHidden();
+  await expect(page.locator("#input-currency")).toHaveValue("USD");
+  await expect(page.locator('#result-list [data-currency="CNY"]')).toHaveAttribute("data-default", "true");
+  expect(JSON.parse((await readPreferences(page)) ?? "{}")).toMatchObject({
+    inputCurrency: "USD", targetCurrencies: [],
+  });
+});
+
+test("announces storage write failure while keeping settings applied", async ({ page }) => {
+  await page.evaluate(() => {
+    Storage.prototype.setItem = () => { throw new Error("disabled"); };
+  });
+  await page.locator("#open-settings").click();
+  await page.locator("#default-input-currency").selectOption("EUR");
+  await page.locator("#save-settings").click();
+  await expect(page.locator("#input-currency")).toHaveValue("EUR");
+  await expect(page.locator("#sync-status")).toHaveText("设置已应用，但浏览器没有保存它");
+});
+
+test("keeps an unavailable saved target through preference edits and reloads", async ({ page }) => {
+  await page.evaluate((key) => {
+    localStorage.setItem(key, JSON.stringify({ inputCurrency: "JPY", targetCurrencies: ["JPY", "EUR"] }));
+  }, preferencesKey);
+  await page.route("**/api/rates", (route) => route.fulfill({
+    json: { ...ratePayload, cachedAt: Date.now(), rates: { USD: 1, CNY: 7, EUR: 0.9 } },
+  }), { times: 1 });
+  await page.reload();
+  await expect(page.locator('#result-list [data-currency="EUR"]')).toBeVisible();
+  await expect(page.locator('#result-list [data-currency="JPY"]')).toHaveCount(0);
+  await expect(page.locator("#input-currency")).toHaveValue("USD");
+  await page.locator("#input-currency").selectOption("EUR");
+  await page.locator('[data-pin-currency="EUR"]').focus();
+  await page.locator('[data-pin-currency="EUR"]').press("Enter");
+  expect(JSON.parse((await readPreferences(page)) ?? "{}").targetCurrencies).toEqual(["EUR", "JPY"]);
+
+  await page.reload();
+  await expect(page.locator('#result-list [data-currency="JPY"]')).toBeVisible();
+});
+
+test("recovers from an initial 503 without losing the typed amount", async ({ page }) => {
+  await page.route("**/api/rates", (route) => route.fulfill({
+    status: 503, json: { error: "rates_unavailable", message: "Rates unavailable" },
+  }), { times: 1 });
+  await page.reload();
+  await expect(page.locator("#rates-error")).toBeVisible();
+
+  await page.locator("#amount").fill("21");
+  await page.locator("#retry-rates").click();
+  await expect(page.locator("#rates-error")).toBeHidden();
+  await expect(page.locator("#amount")).toHaveValue("21");
+  await expect(page.locator("[data-result-value]")).toHaveAttribute("data-raw-value", "147");
+});
+
+test("times out a stalled rate request and enables Retry", async ({ page }) => {
+  await page.route("**/api/rates", () => {
+    // Leave the request pending until the client's deadline aborts it.
+  }, { times: 1 });
+  await page.reload();
+  await expect(page.locator("#rates-error")).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator("#retry-rates")).toBeEnabled();
+  await page.locator("#retry-rates").click();
+  await expect(page.locator("[data-result-value]")).toHaveAttribute("data-raw-value", "700");
+});
+
+test("labels a stale response as cached data", async ({ page }) => {
+  await page.route("**/api/rates", (route) => route.fulfill({
+    json: { ...ratePayload, cachedAt: Date.now() - 3_600_000, cacheStatus: "stale" },
+  }), { times: 1 });
+  await page.reload();
+  await expect(page.locator("#sync-signal")).toHaveClass(/is-warning/);
+  await expect(page.locator("#source-note-status")).toContainText("缓存于");
+  await expect(page.locator("[data-result-value]")).toHaveAttribute("data-raw-value", "700");
+});
+
+test("keeps the results when a scheduled rate refresh fails and offers Retry", async ({ page }) => {
+  const now = Date.now();
+  await page.clock.install({ time: now });
+  let requests = 0;
+  await page.route("**/api/rates", (route) => {
+    requests += 1;
+    if (requests === 2) return route.fulfill({ status: 503, json: { error: "rates_unavailable" } });
+    return route.fulfill({
+      json: {
+        ...ratePayload,
+        cachedAt: requests === 1 ? now : now + 3_606_000,
+        rates: { ...ratePayload.rates, CNY: requests === 1 ? 7 : 8 },
+      },
+    });
+  });
+  await page.reload();
+  await page.locator("#amount").fill("21");
+  const result = page.locator("[data-result-value]");
+  await expect(result).toHaveAttribute("data-raw-value", "147");
+
+  await page.clock.fastForward(3_606_000);
+  await expect(page.locator("#source-note-status")).toContainText("汇率可能已过期");
+  await expect(page.locator("#sync-signal")).toHaveClass(/is-warning/);
+  await expect(page.locator("#rates-error")).toBeHidden();
+  await expect(result).toHaveAttribute("data-raw-value", "147");
+
+  await page.locator("#retry-refresh").click();
+  await expect(result).toHaveAttribute("data-raw-value", "168");
+  await expect(page.locator("#sync-signal")).not.toHaveClass(/is-warning/);
+  expect(requests).toBe(3);
+});
+
+test("refreshes aged rates when the page becomes visible and ignores overlapping refreshes", async ({ page }) => {
+  const now = Date.now();
+  await page.clock.install({ time: now });
+  const availableAfter = now + 3_605_000;
+  let requests = 0;
+  await page.route("**/api/rates", async (route) => {
+    requests += 1;
+    await route.fulfill({
+      json: {
+        ...ratePayload,
+        cachedAt: requests === 1 ? now : availableAfter,
+        rates: { ...ratePayload.rates, CNY: requests === 1 ? 7 : 9 },
+      },
+    });
+  });
+  await page.reload();
+  const result = page.locator("[data-result-value]");
+  await expect(result).toHaveAttribute("data-raw-value", "700");
+
+  await page.clock.setSystemTime(availableAfter);
+  await page.evaluate(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(result).toHaveAttribute("data-raw-value", "900");
+  expect(requests).toBe(2);
 });
 
 test("enforces five target slots and avoids horizontal overflow", async ({ page }) => {
@@ -177,10 +384,35 @@ test("enforces five target slots and avoids horizontal overflow", async ({ page 
 });
 
 test("keeps only the Chinese slogan and hides English intro copy", async ({ page }) => {
+  await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("看心里有数的价格");
   await expect(page.locator(".intro-copy")).toHaveCount(0);
   await expect(page.locator(".intro .eyebrow")).toHaveCount(0);
   await expect(page.getByText("PERSONAL CURRENCY CONVERTER")).toHaveCount(0);
+});
+
+test("uses arrow keys, Home, End, Escape and Tab in the language menu", async ({ page }) => {
+  const trigger = page.locator("#open-language");
+  const menu = page.getByRole("menu");
+  await trigger.press("ArrowDown");
+  await expect(menu.getByRole("menuitemradio", { name: "简体中文" })).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(menu.getByRole("menuitemradio", { name: "繁體中文" })).toBeFocused();
+  await page.keyboard.press("Home");
+  await page.keyboard.press("ArrowUp");
+  await expect(menu.getByRole("menuitemradio", { name: "English" })).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(menu.getByRole("menuitemradio", { name: "简体中文" })).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(menu.getByRole("menuitemradio", { name: "English" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(trigger).toBeFocused();
+
+  await trigger.press("Enter");
+  await page.keyboard.press("Tab");
+  await expect(menu).toBeHidden();
+  await expect(page.locator("#open-settings")).toBeFocused();
 });
 
 test("switches language from the header control and persists it with currency preferences", async ({
@@ -189,6 +421,7 @@ test("switches language from the header control and persists it with currency pr
   await page.getByRole("button", { name: "语言" }).click();
   await page.getByRole("menuitemradio", { name: "English" }).click();
 
+  await expect(page.locator("html")).toHaveAttribute("lang", "en");
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Know the price in your head");
   await expect(page.getByRole("button", { name: "Settings" })).toBeVisible();
   await expect(page.getByText("PERSONAL CURRENCY CONVERTER")).toHaveCount(0);
@@ -225,9 +458,18 @@ test.describe("language recommendation", () => {
   test.use({ locale: "en-US" });
 
   test("recommends the system language without auto-switching", async ({ page }) => {
-    await expect(page.getByRole("dialog", { name: "Use English?" })).toBeVisible();
+    const prompt = page.getByRole("dialog", { name: "Use English?" });
+    await expect(prompt).toBeVisible();
+    await expect(prompt).toHaveAttribute("lang", "en");
+    await expect(prompt).toHaveAttribute("data-presentation", "banner");
+    await expect(page.locator("dialog:modal")).toHaveCount(0);
+    expect(await prompt.evaluate((dialog) => dialog.contains(document.activeElement))).toBe(false);
+    await expect(page.locator("#locale-announcer")).toHaveText("Use English?");
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("看心里有数的价格");
 
+    await page.locator("#amount").click();
+    await page.locator("#amount").fill("25");
+    await expect(page.locator("[data-result-value]")).toHaveAttribute("data-raw-value", "175");
     await page.getByRole("button", { name: "Use English" }).click();
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("Know the price in your head");
 
@@ -245,12 +487,21 @@ test.describe("language recommendation", () => {
     await expect(page.getByRole("dialog", { name: "Use English?" })).toBeHidden();
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("看心里有数的价格");
   });
+
+  test("can dismiss the recommendation with Escape while typing", async ({ page }) => {
+    await expect(page.getByRole("dialog", { name: "Use English?" })).toBeVisible();
+    await page.locator("#amount").press("Escape");
+    await expect(page.getByRole("dialog", { name: "Use English?" })).toBeHidden();
+    await expect(page.locator("#amount")).toBeFocused();
+    expect(JSON.parse((await readPreferences(page)) ?? "{}").locale).toBe("zh-CN");
+  });
 });
 
 test("keeps the input and five home-currency results in the first mobile viewport", async ({
   page,
 }, testInfo) => {
   test.skip(!testInfo.project.name.includes("mobile"));
+  await page.setViewportSize({ width: 375, height: 667 });
 
   await page.getByRole("button", { name: "设置" }).click();
   for (const code of ["CNY", "JPY", "EUR", "GBP", "AUD"]) {
@@ -258,22 +509,29 @@ test("keeps the input and five home-currency results in the first mobile viewpor
   }
   await page.getByRole("button", { name: "保存设置" }).click();
 
-  await expect(page.getByLabel("金额", { exact: true })).toBeInViewport();
-  await expect(page.locator('#result-list [data-currency="AUD"]')).toBeInViewport();
+  await expect(page.locator("#amount-form")).toHaveCSS("position", "fixed");
+  await expect(page.locator("#result-list .result-card")).toHaveCount(5);
+  await expect.poll(() => page.evaluate(() => {
+    const bar = document.querySelector("#amount-form")!.getBoundingClientRect();
+    const controls = [...document.querySelectorAll("#amount, #clear-amount, #input-currency")];
+    const results = [...document.querySelectorAll("#result-list .result-card")];
+    const inViewport = ({ top, right, bottom, left }: DOMRect) =>
+      top >= 0 && right <= innerWidth && left >= 0 && bottom <= innerHeight;
+    return {
+      controlsVisible: controls.length === 3 && controls.every((control) => inViewport(control.getBoundingClientRect())),
+      rowsAboveBar: results.every((row) => {
+        const bounds = row.getBoundingClientRect();
+        return inViewport(bounds) && bounds.bottom <= bar.top;
+      }),
+      observerMatches: document.documentElement.style.getPropertyValue("--mobile-bar-block-size") === `${Math.ceil(bar.height)}px`,
+    };
+  })).toEqual({ controlsVisible: true, rowsAboveBar: true, observerMatches: true });
+});
 
-  const fitsFirstViewport = await page.evaluate(() => {
-    const amount = document.querySelector("#amount")?.getBoundingClientRect();
-    const inputBar = document.querySelector("#amount-form")?.getBoundingClientRect();
-    const lastResult = document
-      .querySelector('#result-list [data-currency="AUD"]')
-      ?.getBoundingClientRect();
-    return Boolean(
-      amount &&
-      inputBar &&
-      lastResult &&
-      amount.top >= 0 &&
-      lastResult.bottom <= inputBar.top
-    );
-  });
-  expect(fitsFirstViewport).toBe(true);
+test("uses a non-fixed amount bar at desktop width", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect(page.locator("#amount-form")).not.toHaveCSS("position", "fixed");
+  await expect.poll(() => page.evaluate(() =>
+    document.documentElement.style.getPropertyValue("--mobile-bar-block-size"),
+  )).toBe("");
 });
