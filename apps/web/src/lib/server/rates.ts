@@ -6,7 +6,7 @@ export const RATE_RETENTION_SECONDS = 48 * 60 * 60;
 const MIN_UNIX_TIMESTAMP = 946_684_800;
 const SECONDS_PER_DAY = 24 * 60 * 60;
 const MAX_CACHE_CLOCK_SKEW_MS = 5 * 60 * 1_000;
-const MAX_UPSTREAM_BODY_LENGTH = 1_000_000;
+const MAX_UPSTREAM_BODY_BYTES = 1_000_000;
 
 export interface RateCache {
   get<T>(key: string, type: "json"): Promise<T | null>;
@@ -127,6 +127,48 @@ async function readCachedRates(cache: RateCache, now: number): Promise<CachedRat
   }
 }
 
+async function readUpstreamBody(response: Response): Promise<string> {
+  if (Number(response.headers.get("content-length")) > MAX_UPSTREAM_BODY_BYTES) {
+    void response.body?.cancel().catch(() => {});
+    throw new Error("The upstream response is too large.");
+  }
+
+  if (!response.body) {
+    throw new Error("The upstream response has no body.");
+  }
+
+  const reader = response.body.getReader();
+  let body = new Uint8Array(0);
+  let bytesRead = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        return new TextDecoder().decode(body.subarray(0, bytesRead));
+      }
+
+      const nextLength = bytesRead + value.byteLength;
+      if (nextLength > MAX_UPSTREAM_BODY_BYTES) {
+        void reader.cancel().catch(() => {});
+        throw new Error("The upstream response is too large.");
+      }
+
+      if (nextLength > body.length) {
+        const capacity = Math.min(MAX_UPSTREAM_BODY_BYTES, Math.max(nextLength, body.length * 2));
+        const expanded = new Uint8Array(capacity);
+        expanded.set(body);
+        body = expanded;
+      }
+
+      body.set(value, bytesRead);
+      bytesRead = nextLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 async function refreshRates(
   cache: RateCache,
   fetcher: typeof fetch,
@@ -141,15 +183,7 @@ async function refreshRates(
     throw new Error(`The upstream service returned HTTP ${response.status}.`);
   }
 
-  if (Number(response.headers.get("content-length")) > MAX_UPSTREAM_BODY_LENGTH) {
-    throw new Error("The upstream response is too large.");
-  }
-
-  const body = await response.text();
-  if (body.length > MAX_UPSTREAM_BODY_LENGTH) {
-    throw new Error("The upstream response is too large.");
-  }
-
+  const body = await readUpstreamBody(response);
   const fresh = parseUpstreamRates(JSON.parse(body), now);
 
   try {

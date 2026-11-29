@@ -35,7 +35,7 @@ const upstreamPayload = {
   base_code: "USD",
   time_last_update_unix: 1_799_996_400,
   time_next_update_unix: 1_800_003_600,
-  rates: { USD: 1, CNY: 7.1, EUR: 0.9, INVALID: 8, JPY: -1 },
+  rates: { USD: 1, CNY: 7.1, EUR: 0.9, INVALID: 8, JPY: -1, gbp: 0.8 },
 };
 const dayInSeconds = 24 * 60 * 60;
 const lastUpdate = upstreamPayload.time_last_update_unix;
@@ -233,7 +233,7 @@ describe("getExchangeRates", () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
-  it("refreshes and stores a cache miss", async () => {
+  it("refreshes and stores only valid rates from an otherwise valid table", async () => {
     const cache = new MemoryRateCache();
 
     const result = await getExchangeRates(cache, {
@@ -242,7 +242,11 @@ describe("getExchangeRates", () => {
     });
 
     expect(result.cacheStatus).toBe("miss");
-    expect(result.rates.CNY).toBe(7.1);
+    expect(result.rates).toEqual({ USD: 1, CNY: 7.1, EUR: 0.9 });
+    expect(cache.value).toEqual({
+      ...cachedRateTable(now),
+      rates: { USD: 1, CNY: 7.1, EUR: 0.9 },
+    });
     expect(cache.putCalls[0]).toMatchObject({
       key: RATE_CACHE_KEY,
       expirationTtl: RATE_RETENTION_SECONDS,
@@ -340,23 +344,69 @@ describe("getExchangeRates", () => {
 
   it("rejects an oversized Content-Length before reading the upstream body", async () => {
     const cache = new MemoryRateCache();
-    const response = new Response(JSON.stringify(upstreamPayload), {
+    const cancel = vi.fn();
+    const pull = vi.fn((controller: ReadableStreamDefaultController<Uint8Array>) => {
+      controller.close();
+    });
+    const stream = new ReadableStream<Uint8Array>({ pull, cancel }, { highWaterMark: 0 });
+    const response = new Response(stream, {
       headers: { "Content-Length": "1000001" },
     });
-    const readBody = vi.spyOn(response, "text");
 
     await expect(getExchangeRates(cache, { now, fetcher: async () => response }))
       .rejects.toMatchObject({ cause: { message: "The upstream response is too large." } });
-    expect(readBody).not.toHaveBeenCalled();
+    expect(pull).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledOnce();
     expect(cache.putCalls).toHaveLength(0);
   });
 
-  it("rejects an oversized upstream body with no Content-Length", async () => {
+  it("cancels an oversized stream as soon as it crosses the limit without Content-Length", async () => {
     const cache = new MemoryRateCache();
-    const fetcher = jsonFetcher({ ...upstreamPayload, padding: "x".repeat(1_000_000) });
+    const cancel = vi.fn();
+    const chunk = new Uint8Array(250_000);
+    let chunksRead = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(chunk);
+        chunksRead += 1;
+        if (chunksRead === 20) {
+          controller.close();
+        }
+      },
+      cancel,
+    }, { highWaterMark: 0 });
 
-    await expect(getExchangeRates(cache, { now, fetcher }))
+    await expect(getExchangeRates(cache, { now, fetcher: async () => new Response(stream) }))
       .rejects.toMatchObject({ cause: { message: "The upstream response is too large." } });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(chunksRead).toBe(5);
+    expect(cache.putCalls).toHaveLength(0);
+  });
+
+  it("accepts multibyte JSON at 1,000,000 bytes and rejects it at 1,000,001 bytes", async () => {
+    const cache = new MemoryRateCache();
+    const encoder = new TextEncoder();
+    const payload = { ...upstreamPayload, padding: "é".repeat(499_000) };
+    const json = JSON.stringify(payload);
+    const remainingBytes = 1_000_000 - encoder.encode(json).byteLength;
+    const atLimit = json + " ".repeat(remainingBytes);
+    const aboveLimit = `${atLimit} `;
+
+    await expect(getExchangeRates(cache, { now, fetcher: async () => new Response(atLimit) }))
+      .resolves.toMatchObject({ cacheStatus: "miss" });
+    expect(cache.putCalls).toHaveLength(1);
+
+    const emptyCache = new MemoryRateCache();
+    await expect(getExchangeRates(emptyCache, { now, fetcher: async () => new Response(aboveLimit) }))
+      .rejects.toMatchObject({ cause: { message: "The upstream response is too large." } });
+    expect(emptyCache.putCalls).toHaveLength(0);
+  });
+
+  it("treats a successful upstream response with no body as invalid", async () => {
+    const cache = new MemoryRateCache();
+
+    await expect(getExchangeRates(cache, { now, fetcher: async () => new Response(null) }))
+      .rejects.toMatchObject({ cause: { message: "The upstream response has no body." } });
     expect(cache.putCalls).toHaveLength(0);
   });
 });
