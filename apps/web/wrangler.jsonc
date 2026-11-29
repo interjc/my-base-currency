@@ -11,6 +11,13 @@
 			"id": "b4c7fcd16ea6465dbbfc747c924064d5"
 		}
 	],
+	"ratelimits": [
+		{
+			"name": "API_RATE_LIMITER",
+			"namespace_id": "1001",
+			"simple": { "limit": 60, "period": 60 }
+		}
+	],
 	"observability": {
 		"enabled": true
 	}

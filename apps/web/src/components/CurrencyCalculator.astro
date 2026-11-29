@@ -39,19 +39,19 @@
         data-i18n-aria-label="languageMenu"
         aria-label="选择语言"
       >
-        <button type="button" role="menuitemradio" data-locale="zh-CN" lang="zh-CN" aria-checked="true">
+        <button type="button" role="menuitemradio" data-locale="zh-CN" lang="zh-CN" aria-checked="true" tabindex="-1">
           <span aria-hidden="true">🇨🇳</span>
           <span>简体中文</span>
         </button>
-        <button type="button" role="menuitemradio" data-locale="zh-HK" lang="zh-HK" aria-checked="false">
+        <button type="button" role="menuitemradio" data-locale="zh-HK" lang="zh-HK" aria-checked="false" tabindex="-1">
           <span aria-hidden="true">🇭🇰</span>
           <span>繁體中文</span>
         </button>
-        <button type="button" role="menuitemradio" data-locale="ja" lang="ja" aria-checked="false">
+        <button type="button" role="menuitemradio" data-locale="ja" lang="ja" aria-checked="false" tabindex="-1">
           <span aria-hidden="true">🇯🇵</span>
           <span>日本語</span>
         </button>
-        <button type="button" role="menuitemradio" data-locale="en" lang="en" aria-checked="false">
+        <button type="button" role="menuitemradio" data-locale="en" lang="en" aria-checked="false" tabindex="-1">
           <span aria-hidden="true">🇺🇸</span>
           <span>English</span>
         </button>
@@ -136,7 +136,7 @@
       <div class="error-panel" id="rates-error" hidden>
         <span aria-hidden="true">!</span>
         <p data-i18n="ratesError">暂时无法获取汇率。金额会保留，你可以稍后重试。</p>
-        <button class="pixel-button compact" id="retry-rates" type="button" data-i18n="retrySync">重新同步</button>
+        <button class="pixel-button" id="retry-rates" type="button" data-i18n="retrySync">重新同步</button>
       </div>
     </div>
 
@@ -150,12 +150,13 @@
       </div>
 
       <ul class="result-list" id="result-list" role="list">
-        <li class="result-card is-loading">
-          <span class="result-code">CNY</span>
+        <li class="result-card is-loading" data-default="true">
+          <span class="result-code"><span class="result-iso">CNY</span> <span class="result-name">人民币</span></span>
           <strong class="result-value">—</strong>
           <small data-i18n="waitingRates">等待汇率同步</small>
         </li>
       </ul>
+      <p id="result-announcer" class="visually-hidden" aria-live="polite"></p>
 
       <button
         class="add-target"
@@ -178,6 +179,7 @@
       <a href="https://www.exchangerate-api.com" target="_blank" rel="noreferrer">ExchangeRate-API</a>
       <span id="source-note-status"> 提供 · 正在同步…</span>
     </span>
+    <button class="pixel-button" id="retry-refresh" type="button" data-i18n="retrySync" hidden>重新同步</button>
   </p>
   <p id="sync-status" class="visually-hidden" aria-live="polite">正在同步汇率…</p>
 </main>
@@ -271,7 +273,8 @@
   </form>
 </dialog>
 
-<dialog class="locale-prompt" id="locale-prompt" aria-labelledby="locale-prompt-title" closedby="any">
+<p id="locale-announcer" class="visually-hidden" aria-live="polite"></p>
+<dialog class="locale-prompt" id="locale-prompt" aria-labelledby="locale-prompt-title" aria-describedby="locale-prompt-copy" data-presentation="banner" lang="en">
   <div class="dialog-edge" aria-hidden="true"></div>
   <div class="locale-prompt-body">
     <p class="locale-prompt-flag" id="locale-prompt-flag" aria-hidden="true">🇺🇸</p>
