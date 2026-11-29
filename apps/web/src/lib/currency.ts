@@ -39,16 +39,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isCurrencyCode(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Z]{3}$/.test(value);
+function normalizeCurrencyCode(value: unknown): string | null {
+  return typeof value === "string" && /^[A-Za-z]{3}$/.test(value) ? value.toUpperCase() : null;
 }
 
 export function sanitizeStoredPreferences(value: unknown): CurrencyPreferences {
   const input = isRecord(value) ? value : {};
-  const targets: unknown[] = Array.isArray(input.targetCurrencies) ? input.targetCurrencies : [];
+  const rawTargets: unknown[] = Array.isArray(input.targetCurrencies) ? input.targetCurrencies : [];
+  const targets = rawTargets.map(normalizeCurrencyCode).filter((code) => code !== null);
   return {
-    inputCurrency: isCurrencyCode(input.inputCurrency) ? input.inputCurrency : DEFAULT_INPUT_CURRENCY,
-    targetCurrencies: [...new Set(targets.filter(isCurrencyCode))].slice(0, MAX_TARGET_CURRENCIES),
+    inputCurrency: normalizeCurrencyCode(input.inputCurrency) ?? DEFAULT_INPUT_CURRENCY,
+    targetCurrencies: [...new Set(targets)].slice(0, MAX_TARGET_CURRENCIES),
   };
 }
 
@@ -69,37 +70,6 @@ export function mergePersistedTargets(
 ): string[] {
   const unavailableTargets = storedTargets.filter((code) => !available.has(code));
   return [...new Set([...visibleTargets, ...unavailableTargets])].slice(0, MAX_TARGET_CURRENCIES);
-}
-
-export function sanitizePreferences(
-  value: unknown,
-  availableCurrencies: ReadonlySet<string>,
-): CurrencyPreferences {
-  if (!isRecord(value)) {
-    return { ...DEFAULT_PREFERENCES };
-  }
-
-  const candidateInput =
-    typeof value.inputCurrency === "string"
-      ? value.inputCurrency.toUpperCase()
-      : DEFAULT_INPUT_CURRENCY;
-  const inputCurrency = availableCurrencies.has(candidateInput)
-    ? candidateInput
-    : DEFAULT_INPUT_CURRENCY;
-
-  const rawTargets = Array.isArray(value.targetCurrencies)
-    ? value.targetCurrencies
-    : [];
-  const targetCurrencies = rawTargets
-    .filter((item): item is string => typeof item === "string")
-    .map((item) => item.toUpperCase())
-    .filter(
-      (item, index, items) =>
-        availableCurrencies.has(item) && items.indexOf(item) === index,
-    )
-    .slice(0, MAX_TARGET_CURRENCIES);
-
-  return { inputCurrency, targetCurrencies };
 }
 
 export function getEffectiveTargetCurrencies(
@@ -166,7 +136,7 @@ function decimalSeparator(value: string): "." | "," | null {
   if (dot >= 0 && comma >= 0) return dot > comma ? "." : ",";
 
   if (dot >= 0 && dot === value.indexOf(".")) return ".";
-  if (comma >= 0 && comma === value.indexOf(",") && !/^\d{1,3},\d{3}$/.test(value)) {
+  if (comma >= 0 && comma === value.indexOf(",") && !/^[1-9]\d{0,2},\d{3}$/.test(value)) {
     return ",";
   }
   return null;
@@ -185,7 +155,7 @@ export function parseAmountInput(value: string): ParsedAmount {
 
   const decimal = decimalSeparator(normalized);
   const [whole, fraction = "", extra] = decimal ? normalized.split(decimal) : [normalized];
-  const validWhole = /^\d*$/.test(whole) || /^\d{1,3}([., ])\d{3}(?:\1\d{3})*$/.test(whole);
+  const validWhole = /^\d*$/.test(whole) || /^[1-9]\d{0,2}([., ])\d{3}(?:\1\d{3})*$/.test(whole);
   if (extra !== undefined || !validWhole || !/^\d*$/.test(fraction) || !(whole || fraction)) {
     return { ok: false, reason: "invalid" };
   }
@@ -199,6 +169,7 @@ export function parseAmountInput(value: string): ParsedAmount {
   return { ok: true, amount };
 }
 
+/** Returns the parsed amount, or null for empty or invalid input. */
 export function parseAmount(value: string): number | null {
   const result = parseAmountInput(value);
   return result.ok ? result.amount : null;

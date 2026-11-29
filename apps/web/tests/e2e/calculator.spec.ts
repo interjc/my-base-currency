@@ -69,6 +69,8 @@ test("distinguishes grouped, decimal-comma, and malformed amounts", async ({ pag
   await amount.fill("64,5");
   await expect(result).toHaveAttribute("data-raw-value", "451.5");
   await expect(page.locator("#result-announcer")).toHaveText("64.5 USD 约等于 ¥451.50（人民币）");
+  await amount.fill("0.0000001");
+  await expect(page.locator("#result-announcer")).toContainText("0.0000001 USD");
 
   await amount.fill("12 34");
   await amount.blur();
@@ -262,6 +264,10 @@ test("keeps an unavailable saved target through preference edits and reloads", a
   await expect(page.locator('#result-list [data-currency="EUR"]')).toBeVisible();
   await expect(page.locator('#result-list [data-currency="JPY"]')).toHaveCount(0);
   await expect(page.locator("#input-currency")).toHaveValue("USD");
+  await page.locator("#open-settings").click();
+  await expect(page.locator("#default-input-currency")).toHaveValue("USD");
+  await page.locator("#save-settings").click();
+  expect(JSON.parse((await readPreferences(page)) ?? "{}").inputCurrency).toBe("JPY");
   await page.locator("#input-currency").selectOption("EUR");
   await page.locator('[data-pin-currency="EUR"]').focus();
   await page.locator('[data-pin-currency="EUR"]').press("Enter");
@@ -269,6 +275,29 @@ test("keeps an unavailable saved target through preference edits and reloads", a
 
   await page.reload();
   await expect(page.locator('#result-list [data-currency="JPY"]')).toBeVisible();
+});
+
+test("restores the default input and keeps unavailable targets when saving the reset draft", async ({ page }) => {
+  await page.evaluate((key) => {
+    localStorage.setItem(key, JSON.stringify({ inputCurrency: "jpy", targetCurrencies: ["jpy", "EUR"] }));
+  }, preferencesKey);
+  await page.route("**/api/rates", (route) => route.fulfill({
+    json: { ...ratePayload, cachedAt: Date.now(), rates: { USD: 1, CNY: 7, EUR: 0.9 } },
+  }), { times: 1 });
+  await page.reload();
+  await expect(page.locator('#result-list [data-currency="EUR"]')).toBeVisible();
+  await page.locator("#open-settings").click();
+  await page.locator("#reset-settings").click();
+  await page.locator("#save-settings").click();
+  await expect(page.locator('#result-list [data-currency="CNY"]')).toHaveAttribute("data-default", "true");
+  expect(JSON.parse((await readPreferences(page)) ?? "{}")).toMatchObject({
+    inputCurrency: "USD", targetCurrencies: ["JPY"],
+  });
+
+  await page.reload();
+  await expect(page.locator("#input-currency")).toHaveValue("USD");
+  await expect(page.locator('#result-list [data-currency="JPY"]')).toBeVisible();
+  await expect(page.locator('#result-list [data-currency="EUR"]')).toHaveCount(0);
 });
 
 test("recovers from an initial 503 without losing the typed amount", async ({ page }) => {
@@ -304,6 +333,8 @@ test("labels a stale response as cached data", async ({ page }) => {
   await expect(page.locator("#sync-signal")).toHaveClass(/is-warning/);
   await expect(page.locator("#source-note-status")).toContainText("缓存于");
   await expect(page.locator("[data-result-value]")).toHaveAttribute("data-raw-value", "700");
+  await page.locator("#retry-refresh").click();
+  await expect(page.locator("#sync-signal")).not.toHaveClass(/is-warning/);
 });
 
 test("keeps the results when a scheduled rate refresh fails and offers Retry", async ({ page }) => {
@@ -338,18 +369,21 @@ test("keeps the results when a scheduled rate refresh fails and offers Retry", a
   expect(requests).toBe(3);
 });
 
-test("refreshes aged rates when the page becomes visible and ignores overlapping refreshes", async ({ page }) => {
+test("refreshes rates on visibility using elapsed time and keeps focus in the add dialog", async ({ page }) => {
   const now = Date.now();
   await page.clock.install({ time: now });
   const availableAfter = now + 3_605_000;
   let requests = 0;
   await page.route("**/api/rates", async (route) => {
     requests += 1;
+    const rates = requests <= 2
+      ? { ...ratePayload.rates, CNY: requests === 1 ? 7 : 9 }
+      : { USD: 1, CNY: 10, EUR: 0.9 };
     await route.fulfill({
       json: {
         ...ratePayload,
         cachedAt: requests === 1 ? now : availableAfter,
-        rates: { ...ratePayload.rates, CNY: requests === 1 ? 7 : 9 },
+        rates,
       },
     });
   });
@@ -357,13 +391,31 @@ test("refreshes aged rates when the page becomes visible and ignores overlapping
   const result = page.locator("[data-result-value]");
   await expect(result).toHaveAttribute("data-raw-value", "700");
 
-  await page.clock.setSystemTime(availableAfter);
+  await page.locator("#add-target").click();
+  const choice = page.locator('.add-currency-choice[data-currency="JPY"]');
+  await choice.focus();
+
+  await page.clock.setSystemTime(now + 24 * 3_600_000);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(result).toHaveAttribute("data-raw-value", "700");
+
   await page.evaluate(() => {
+    const readElapsed = performance.now.bind(performance);
+    performance.now = () => readElapsed() + 3_605_000;
     document.dispatchEvent(new Event("visibilitychange"));
     document.dispatchEvent(new Event("visibilitychange"));
   });
   await expect(result).toHaveAttribute("data-raw-value", "900");
   expect(requests).toBe(2);
+  await expect(choice).toBeFocused();
+
+  await page.evaluate(() => {
+    const readElapsed = performance.now.bind(performance);
+    performance.now = () => readElapsed() + 3_605_000;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(result).toHaveAttribute("data-raw-value", "1000");
+  await expect(page.locator("#add-currency-search")).toBeFocused();
 });
 
 test("enforces five target slots and avoids horizontal overflow", async ({ page }) => {
@@ -468,6 +520,7 @@ test.describe("language recommendation", () => {
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("看心里有数的价格");
 
     await page.locator("#amount").click();
+    await expect(page.locator("#amount")).toBeFocused();
     await page.locator("#amount").fill("25");
     await expect(page.locator("[data-result-value]")).toHaveAttribute("data-raw-value", "175");
     await page.getByRole("button", { name: "Use English" }).click();
@@ -476,6 +529,19 @@ test.describe("language recommendation", () => {
     await page.reload();
     await expect(page.getByRole("dialog", { name: "Use English?" })).toBeHidden();
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("Know the price in your head");
+  });
+
+  test("keeps recommending the language after saving currencies without choosing a language", async ({ page }) => {
+    const prompt = page.getByRole("dialog", { name: "Use English?" });
+    await expect(prompt).toBeVisible();
+    await page.locator("#input-currency").selectOption("JPY");
+    expect(JSON.parse((await readPreferences(page)) ?? "{}")).toEqual({
+      inputCurrency: "JPY", targetCurrencies: [],
+    });
+
+    await page.reload();
+    await expect(prompt).toBeVisible();
+    await expect(page.locator("#input-currency")).toHaveValue("JPY");
   });
 
   test("keeps Simplified Chinese when the recommendation is dismissed", async ({ page }) => {

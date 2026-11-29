@@ -15,7 +15,7 @@ interface DialogOptions {
   closeLanguageMenu: () => void;
   addTarget: (code: string) => boolean;
   focusResultPin: (code: string) => void;
-  onSave: (input: string, targets: string[]) => boolean;
+  onSave: (input: string | null, targets: string[]) => boolean;
 }
 
 export function setupDialogs({
@@ -50,6 +50,8 @@ export function setupDialogs({
   const selectionCount = required<HTMLOutputElement>("#selection-count");
   const targetLimitMessage = required<HTMLParagraphElement>("#target-limit-message");
 
+  let defaultInputChanged = false;
+
   function filterAddableCurrencies(): void {
     const query = addCurrencySearch.value.trim().toLocaleLowerCase(getIntlLocale());
     for (const choice of addCurrencyList.querySelectorAll<HTMLElement>(".add-currency-choice")) {
@@ -59,6 +61,10 @@ export function setupDialogs({
   }
 
   function populateAddableCurrencies(): void {
+    const active = document.activeElement;
+    const focusedCode = active instanceof HTMLButtonElement && addCurrencyList.contains(active)
+      ? active.dataset.currency
+      : undefined;
     const selected = new Set(workingTargets());
     const fragment = document.createDocumentFragment();
 
@@ -85,6 +91,10 @@ export function setupDialogs({
 
     addCurrencyList.replaceChildren(fragment);
     filterAddableCurrencies();
+    if (focusedCode) {
+      const choice = addCurrencyList.querySelector<HTMLButtonElement>(`[data-currency="${focusedCode}"]:not([hidden])`);
+      (choice ?? addCurrencySearch).focus();
+    }
   }
 
   function openAddCurrency(): void {
@@ -170,6 +180,7 @@ export function setupDialogs({
 
     closeLanguageMenu();
     populateSelect(defaultInputSelect, getPreferences().inputCurrency);
+    defaultInputChanged = false;
     populateTargetCurrencies();
     currencySearch.value = "";
     targetLimitMessage.textContent = "";
@@ -209,6 +220,9 @@ export function setupDialogs({
   closeSettingsButton.addEventListener("click", () => settingsDialog.close());
   cancelSettingsButton.addEventListener("click", () => settingsDialog.close());
 
+  defaultInputSelect.addEventListener("change", () => {
+    defaultInputChanged = true;
+  });
   currencySearch.addEventListener("input", filterTargetCurrencies);
   currencySearch.addEventListener("keydown", preventSearchSubmit);
   targetCurrencyList.addEventListener("change", (event) => {
@@ -219,13 +233,15 @@ export function setupDialogs({
 
   settingsForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    const saved = onSave(defaultInputSelect.value, selectedTargetInputs().map((input) => input.value));
+    const input = defaultInputChanged ? defaultInputSelect.value : null;
+    const saved = onSave(input, selectedTargetInputs().map((target) => target.value));
     settingsDialog.close();
     announce(t(saved ? "settingsSaved" : "storageFailed"));
   });
 
   resetSettingsButton.addEventListener("click", () => {
     defaultInputSelect.value = DEFAULT_INPUT_CURRENCY;
+    defaultInputChanged = true;
     for (const input of selectedTargetInputs()) input.checked = false;
     currencySearch.value = "";
     filterTargetCurrencies();

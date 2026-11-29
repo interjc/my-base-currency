@@ -1,4 +1,5 @@
 import type { RateTable } from "../lib/currency";
+import { planRateRefresh } from "../lib/rate-refresh";
 import { required, type Translator } from "./dom";
 
 interface RatesApiResponse {
@@ -12,8 +13,6 @@ interface RatesApiResponse {
 
 type RatesView = "loading" | "ready" | "error" | "refresh-error";
 
-const RATE_FRESHNESS_MS = 3_600_000;
-const RATE_RETRY_DELAY_MS = 60_000;
 const RATE_TIMEOUT_MS = 10_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -58,19 +57,21 @@ export function setupRatesClient(
   let ratesView: RatesView = "loading";
   let ratesInFlight = false;
   let refreshTimer: number | undefined;
+  let refreshPlan: ReturnType<typeof planRateRefresh> | null = null;
 
   function renderRateStatus(): void {
     const stale = lastRatesPayload?.cacheStatus === "stale";
     syncSignal.classList.toggle("is-loading", ratesView === "loading");
     syncSignal.classList.toggle("is-warning", stale || ratesView === "error" || ratesView === "refresh-error");
     errorPanel.hidden = ratesView !== "error";
-    retryRefreshButton.hidden = ratesView !== "refresh-error";
+    retryRefreshButton.hidden = ratesView !== "refresh-error" && !stale;
 
+    let status: string;
     if (ratesView === "refresh-error") {
-      syncStatus.textContent = t("ratesRefreshFailed");
-      sourceNoteStatus.textContent = ` · ${t("ratesRefreshFailed")}`;
+      status = t("ratesRefreshFailed");
+      sourceNoteStatus.textContent = ` · ${status}`;
     } else if (ratesView === "error") {
-      syncStatus.textContent = t("syncFailed");
+      status = t("syncFailed");
       sourceNoteStatus.textContent = t("sourceNoteError");
     } else if (lastRatesPayload) {
       const time = new Intl.DateTimeFormat(getIntlLocale(), {
@@ -79,12 +80,13 @@ export function setupRatesClient(
         hour: "2-digit",
         minute: "2-digit",
       }).format(lastRatesPayload.sourceUpdatedAt * 1_000);
-      syncStatus.textContent = t(stale ? "staleRates" : lastRatesPayload.cacheStatus === "miss" ? "ratesUpdated" : "ratesOk");
+      status = t(stale ? "staleRates" : lastRatesPayload.cacheStatus === "miss" ? "ratesUpdated" : "ratesOk");
       sourceNoteStatus.textContent = t(stale ? "sourceNoteStale" : "sourceNoteReady", { time });
     } else {
-      syncStatus.textContent = t("syncing");
+      status = t("syncing");
       sourceNoteStatus.textContent = t("sourceNoteLoading");
     }
+    if (syncStatus.textContent !== status) syncStatus.textContent = status;
   }
 
   async function loadRates(): Promise<void> {
@@ -110,32 +112,40 @@ export function setupRatesClient(
         throw new Error("Invalid rates response");
       }
 
+      refreshPlan = planRateRefresh(
+        { status: payload.cacheStatus, cachedAt: payload.cachedAt, responseDate: response.headers.get("Date") },
+        refreshPlan?.consecutiveFailures ?? 0,
+        performance.now(),
+        Math.random(),
+      );
       lastRatesPayload = payload;
       ratesView = "ready";
       onRates(payload.rates);
     } catch {
       ratesView = lastRatesPayload ? "refresh-error" : "error";
+      if (lastRatesPayload) {
+        refreshPlan = planRateRefresh(
+          { status: "failed" },
+          refreshPlan?.consecutiveFailures ?? 0,
+          performance.now(),
+          Math.random(),
+        );
+      }
     } finally {
       ratesInFlight = false;
       retryRatesButton.disabled = false;
       retryRefreshButton.disabled = false;
       renderRateStatus();
-      scheduleRateRefresh();
+      if (refreshPlan) {
+        refreshTimer = window.setTimeout(loadRates, Math.max(0, refreshPlan.dueAt - performance.now()));
+      }
     }
-  }
-
-  function scheduleRateRefresh(): void {
-    if (!lastRatesPayload) return;
-    const remaining = lastRatesPayload.cachedAt + RATE_FRESHNESS_MS - Date.now();
-    const delay = ratesView === "refresh-error" || remaining <= 0 ? RATE_RETRY_DELAY_MS : remaining;
-    const jitter = Math.random() * 5_000;
-    refreshTimer = window.setTimeout(loadRates, Math.min(delay + jitter, 2_147_483_647));
   }
 
   retryRatesButton.addEventListener("click", loadRates);
   retryRefreshButton.addEventListener("click", loadRates);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && lastRatesPayload && Date.now() - lastRatesPayload.cachedAt >= RATE_FRESHNESS_MS) {
+    if (document.visibilityState === "visible" && refreshPlan && performance.now() >= refreshPlan.dueAt) {
       void loadRates();
     }
   });

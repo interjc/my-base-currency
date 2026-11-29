@@ -1,5 +1,15 @@
 const currencyFormatters = new Map<string, Intl.NumberFormat>();
 const rateFormatters = new Map<string, Intl.NumberFormat>();
+const inputFormatters = new Map<string, Intl.NumberFormat>();
+
+export function formatInputAmount(value: number, locale: string): string {
+  let formatter = inputFormatters.get(locale);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(locale, { maximumSignificantDigits: 21 });
+    inputFormatters.set(locale, formatter);
+  }
+  return formatter.format(value);
+}
 
 export function formatAmount(value: number, currency: string, locale: string): string {
   const magnitude = Math.abs(value);

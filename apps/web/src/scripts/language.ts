@@ -33,6 +33,7 @@ export function setupLanguage(
   let currencyNames = new Intl.DisplayNames([LOCALE_META[locale].intl], { type: "currency" });
 
   let recommendedLocale: Locale | null = null;
+  let chosenLocale: Locale | null = null;
 
   function t(key: MessageKey, vars: Record<string, string> = {}): string {
     return translate(locale, key, vars);
@@ -43,6 +44,7 @@ export function setupLanguage(
   }
 
   function persistLocale(next: Locale): void {
+    chosenLocale = next;
     const saved = writeRawStorage({
       ...(readRawStorage() ?? {}),
       locale: next,
@@ -247,7 +249,7 @@ export function setupLanguage(
   return {
     t,
     getIntlLocale: () => LOCALE_META[locale].intl,
-    getLocale: () => locale,
+    getChosenLocale: () => chosenLocale,
     lookupCurrencyName: (code: string) => currencyNames.of(code),
     closeLanguageMenu,
     applyStaticTranslations,

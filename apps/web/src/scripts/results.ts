@@ -1,5 +1,5 @@
 import { convertAmount, MAX_TARGET_CURRENCIES, moveCurrencyToFront, type ParsedAmount, type RateTable } from "../lib/currency";
-import { formatAmount, formatUnitRate } from "../lib/format";
+import { formatAmount, formatInputAmount, formatUnitRate } from "../lib/format";
 import { required, type Translator } from "./dom";
 
 interface ResultState {
@@ -170,7 +170,7 @@ export function setupResults({
       const first = conversions[0];
       if (!first) return;
       resultAnnouncer.textContent = t(conversions.length > 1 ? "resultAnnouncementMultiple" : "resultAnnouncement", {
-        amount: String(amount.amount),
+        amount: formatInputAmount(amount.amount, getIntlLocale()),
         input: currentInputCurrency,
         result: formatAmount(first.result, first.code, getIntlLocale()),
         currency: currencyName(first.code),

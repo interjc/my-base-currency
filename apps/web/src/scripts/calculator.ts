@@ -72,9 +72,10 @@ function announceStorageError(): void {
 }
 
 function writePreferences(): boolean {
+  const chosenLocale = language.getChosenLocale();
   return writeRawStorage({
     ...(readRawStorage() ?? {}),
-    locale: language.getLocale(),
+    ...(chosenLocale ? { locale: chosenLocale } : {}),
     ...storedPreferences,
   });
 }
@@ -153,8 +154,10 @@ function applyRates(table: RateTable): void {
   dialogs.refreshAddChoices();
 }
 
-function saveSettings(input: string, targets: string[]): boolean {
-  storedPreferences.inputCurrency = availableCurrencies.has(input) ? input : DEFAULT_INPUT_CURRENCY;
+function saveSettings(input: string | null, targets: string[]): boolean {
+  if (input !== null) {
+    storedPreferences.inputCurrency = availableCurrencies.has(input) ? input : DEFAULT_INPUT_CURRENCY;
+  }
   setStoredTargets(mergeTargetSelection(workingTargets(), targets));
   const saved = writePreferences();
   populateSelect(inputCurrencySelect, preferences.inputCurrency);
