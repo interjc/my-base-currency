@@ -33,6 +33,19 @@ pnpm run deploy:web
 
 部署会创建远端资源，必须在用户明确要求发布后执行。本地开发和构建不会创建线上资源。
 
+## Git 自动构建（Workers Builds）
+
+在 Cloudflare Dashboard 连接 GitHub 仓库后，按下表配置：
+
+| 设置 | 值 |
+| --- | --- |
+| 根目录 | `apps/web` |
+| 构建命令 | `pnpm run build` |
+| 部署命令 | `npx wrangler deploy` |
+| 生产分支 | `main` |
+
+构建镜像没有 nvm，因此不要在 CI 里调用根目录的 `scripts/web/*` 包装脚本；`apps/web` 的 `build` 脚本直接运行 Wrangler 类型生成、`astro check` 和 `astro build`。部署命令也必须在 `apps/web` 内运行，因为 Astro 构建会在这里写入指向 `dist/server/wrangler.json` 的 Wrangler 重定向配置。推送到 `main` 即触发生产部署。
+
 如果改用 Cloudflare Dashboard 的 Git 部署，自动创建的资源 ID 不会回写仓库；需要在 Dashboard 查看。若未来增加 staging 环境，必须单独声明它的 `kv_namespaces`，因为绑定不会从顶层配置继承。
 
 ## 后续需要确认的命名
