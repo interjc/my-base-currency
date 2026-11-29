@@ -1,31 +1,9 @@
 import { env } from "cloudflare:workers";
 import type { APIRoute } from "astro";
 
-import {
-  getExchangeRates,
-  isSameOriginRequest,
-  rateErrorResponse,
-  rateResponseHeaders,
-  ratesUnavailableResponse,
-} from "../../lib/server/rates";
+import { handleCurrenciesRequest } from "../../lib/server/rate-api";
 
-export const GET = (async ({ request }) => {
-  if (!isSameOriginRequest(request)) return rateErrorResponse(403, "forbidden");
-
-  try {
-    const result = await getExchangeRates(env.EXCHANGE_RATES);
-    const { baseCode, rates, sourceUpdatedAt, cachedAt, cacheStatus } = result;
-
-    return Response.json({
-      baseCode,
-      currencies: Object.keys(rates).sort(),
-      sourceUpdatedAt,
-      cachedAt,
-      cacheStatus,
-    }, {
-      headers: rateResponseHeaders(result, Date.now()),
-    });
-  } catch (error) {
-    return ratesUnavailableResponse(error);
-  }
-}) satisfies APIRoute;
+export const ALL = (({ request }) => handleCurrenciesRequest(request, {
+  cache: env.EXCHANGE_RATES,
+  limiter: env.API_RATE_LIMITER,
+})) satisfies APIRoute;

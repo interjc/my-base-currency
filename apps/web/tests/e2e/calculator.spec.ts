@@ -1,6 +1,7 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
 
 const preferencesKey = "base-money.preferences.v1";
+const rateTableCachedAt = Date.now();
 
 const ratePayload = {
   rates: {
@@ -27,7 +28,8 @@ function requestSymbols(url: string): string[] {
 
 function fulfillRates(route: Route, {
   rates = ratePayload.rates as Record<string, number>,
-  cachedAt = Date.now(),
+  cachedAt = rateTableCachedAt,
+  sourceUpdatedAt = ratePayload.sourceUpdatedAt,
   cacheStatus = ratePayload.cacheStatus,
 } = {}) {
   const symbols = requestSymbols(route.request().url());
@@ -43,6 +45,7 @@ function fulfillRates(route: Route, {
       },
       missing: requested.filter((code) => !Object.hasOwn(rates, code)),
       cachedAt,
+      sourceUpdatedAt,
       cacheStatus,
     },
   });
@@ -143,11 +146,16 @@ test("shows loading for a new target and keeps existing results if its request f
   try {
     expect(await requested.promise).toEqual(["JPY"]);
     await expect(yen).toHaveClass(/is-loading/);
+    await expect(yen).toHaveAttribute("aria-busy", "true");
+    await expect(page.locator("#sync-status")).toHaveText("等待汇率同步");
     await expect(yuan).toHaveAttribute("data-raw-value", "700");
   } finally {
     release.resolve();
   }
   await expect(yen).not.toHaveClass(/is-loading/);
+  await expect(yen).not.toHaveAttribute("aria-busy");
+  await expect(yen.locator("small")).toHaveText("汇率加载失败");
+  await expect(page.locator("#sync-status")).toContainText("正在重试");
   await expect(page.locator("#retry-refresh")).toBeVisible();
   await expect(yuan).toHaveAttribute("data-raw-value", "700");
 
@@ -155,6 +163,63 @@ test("shows loading for a new target and keeps existing results if its request f
   await expect(yen.locator("[data-result-value]")).toHaveAttribute("data-raw-value", "15000");
   await expect(page.locator("#retry-refresh")).toBeHidden();
 });
+
+test("clears the warning when a later subset request recovers a failed row", async ({ page }) => {
+  await page.route(ratesUrl, (route) => route.fulfill({ status: 503, json: { error: "rates_unavailable" } }), { times: 1 });
+  await page.locator("#add-target").click();
+  await page.locator('.add-currency-choice[data-currency="JPY"]').click();
+  await expect(page.locator("#retry-refresh")).toBeVisible();
+
+  const requested = page.waitForRequest((request) => ratesUrl(new URL(request.url())));
+  await page.locator("#add-target").click();
+  await page.locator('.add-currency-choice[data-currency="EUR"]').click();
+  expect(requestSymbols((await requested).url())).toEqual(["EUR", "JPY"]);
+  await expect(page.locator('[data-currency="JPY"] [data-result-value]')).toHaveAttribute("data-raw-value", "15000");
+  await expect(page.locator("#retry-refresh")).toBeHidden();
+  await expect(page.locator("#source-note-status")).toContainText("更新于");
+});
+
+test("shows an unsupported rate separately from a failed load", async ({ page }) => {
+  await page.route(ratesUrl, (route) => fulfillRates(route, { rates: { USD: 1, CNY: 7 } }), { times: 1 });
+  await page.locator("#add-target").click();
+  await page.locator('.add-currency-choice[data-currency="JPY"]').click();
+  await expect(page.locator('#result-list [data-currency="JPY"] small')).toHaveText("汇率不可用");
+  await expect(page.locator("#retry-refresh")).toBeHidden();
+});
+
+for (const changedField of ["cachedAt", "sourceUpdatedAt"] as const) {
+  test(`refreshes all active rates when a subset has a different ${changedField}`, async ({ page }) => {
+    const requested: string[][] = [];
+    const pendingFull = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const changedVersion = { [changedField]: changedField === "cachedAt" ? rateTableCachedAt + 1_000 : ratePayload.sourceUpdatedAt + 1 };
+    await page.route(ratesUrl, async (route) => {
+      const symbols = requestSymbols(route.request().url());
+      requested.push(symbols);
+      if (symbols.includes("CNY")) {
+        pendingFull.resolve();
+        await release.promise;
+      }
+      await fulfillRates(route, { ...changedVersion, rates: { USD: 1, CNY: 8, JPY: 160 } });
+    });
+
+    const yuan = page.locator('[data-currency="CNY"] [data-result-value]');
+    const yen = page.locator('#result-list [data-currency="JPY"]');
+    try {
+      await page.locator("#add-target").click();
+      await page.locator('.add-currency-choice[data-currency="JPY"]').click();
+      await pendingFull.promise;
+      await expect(yuan).toHaveAttribute("data-raw-value", "700");
+      await expect(yen).toHaveAttribute("aria-busy", "true");
+    } finally {
+      release.resolve();
+    }
+
+    await expect(yuan).toHaveAttribute("data-raw-value", "800");
+    await expect(yen.locator("[data-result-value]")).toHaveAttribute("data-raw-value", "16000");
+    expect(requested).toEqual([["JPY"], ["CNY", "JPY", "USD"]]);
+  });
+}
 
 test("stays within six non-USD symbols with five targets and a distinct input", async ({ page }) => {
   await page.evaluate((key) => {
@@ -449,6 +514,25 @@ test("recovers from an initial 503 without losing the typed amount", async ({ pa
   await expect(page.locator("#rates-error")).toBeHidden();
   await expect(page.locator("#amount")).toHaveValue("21");
   await expect(page.locator("[data-result-value]")).toHaveAttribute("data-raw-value", "147");
+});
+
+test("recovers a failed startup currency list on the next automatic refresh", async ({ page }) => {
+  await page.clock.install();
+  let requests = 0;
+  await page.route(currenciesUrl, (route) => {
+    requests += 1;
+    return requests === 1
+      ? route.fulfill({ status: 503, json: { error: "rates_unavailable" } })
+      : fulfillCurrencies(route);
+  });
+  await page.reload();
+  await expect(page.locator("#rates-error")).toBeVisible();
+  await page.locator("#amount").fill("21");
+
+  await page.clock.fastForward(66_000);
+  await expect(page.locator("#rates-error")).toBeHidden();
+  await expect(page.locator("[data-result-value]")).toHaveAttribute("data-raw-value", "147");
+  expect(requests).toBe(2);
 });
 
 test("times out a stalled rate request and enables Retry", async ({ page }) => {

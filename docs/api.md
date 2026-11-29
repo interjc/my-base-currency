@@ -1,8 +1,10 @@
 # Web API
 
-两个端点只接受同源页面请求。请求必须包含 `Sec-Fetch-Site: same-origin`；若包含 `Origin`，该值必须与请求 URL 的源完全一致。
+两个端点只接受 `GET`。若请求带有 `Sec-Fetch-Site`，其值必须为 `same-origin`。缺少该头时，`Referer` 必须是与请求 URL 同源的有效 URL。若包含 `Origin`，该值必须与请求 URL 的源完全一致，`Origin: null` 会被拒绝。
 
-页面注明汇率来源为 ExchangeRate-API，以满足开放端点的署名要求。完整数据表保存在服务端 KV 中，同源计算器只获取币种代码和当前换算所需的汇率，以遵守上游的再分发限制。
+页面注明汇率来源为 ExchangeRate-API，以满足开放端点的署名要求。完整数据表保存在服务端 KV 中，同源计算器只获取币种代码和当前换算所需的汇率，以减少再分发风险。
+
+两个端点共用按客户端 IP 计算的限额，每 60 秒最多 60 次请求。限流用于增加批量抓取的成本，缺少限流绑定时请求仍可继续。要确认完全符合上游条款，仍需取得服务商的明确许可或选择允许该用途的付费方案。
 
 ## `GET /api/currencies`
 
@@ -46,7 +48,7 @@
 - `miss` 表示已从上游成功刷新。缓存年龄达到 1 小时、`cachedAt` 在未来、KV 读取失败或数据无效时，服务端会尝试刷新。
 - `stale` 表示上游刷新失败，返回经验证且缓存年龄小于 48 小时的 KV 数据。若 `cachedAt` 在未来但偏差不超过 5 分钟，该数据也可在刷新失败时回退使用。客户端应根据 `cacheStatus` 标明数据状态。
 
-`200` 响应包含 `Vary: Sec-Fetch-Site, Origin`。`hit` 和 `miss` 响应将距离 `cachedAt` 满 1 小时的剩余时间向下取整为秒，再限制在 0 至 300 秒之间。大于 0 时返回 `Cache-Control: private, max-age=<秒>`，等于 0 时返回 `Cache-Control: no-cache`。`stale` 响应使用 `Cache-Control: no-store`。
+`200` 响应包含 `Vary: Sec-Fetch-Site, Origin, Referer`。`hit` 和 `miss` 响应将距离 `cachedAt` 满 1 小时的剩余时间向下取整为秒，再限制在 0 至 300 秒之间。大于 0 时返回 `Cache-Control: private, max-age=<秒>`，等于 0 时返回 `Cache-Control: private, no-cache`。`stale` 响应使用 `Cache-Control: no-store`。
 
 ## 错误响应
 
@@ -56,7 +58,11 @@
 | --- | --- | --- |
 | `400` | `error: "invalid_symbols"`、`message` | `/api/rates` 的 `symbols` 缺失、为空、包含格式错误的代码，或超过 6 个不同的非 USD 代码 |
 | `403` | `error: "forbidden"` | 请求未通过同源检查 |
+| `405` | `error: "method_not_allowed"` | `HEAD`、`OPTIONS` 或其他非 `GET` 请求。响应包含 `Allow: GET` |
+| `429` | `error: "rate_limited"` | 超过客户端限额。响应包含 `Retry-After: 60` |
 | `503` | `error: "rates_unavailable"`、`message` | 上游请求失败（含无效响应），且 KV 无可用回退数据 |
+
+用构建后的 Worker 验证 `OPTIONS` 响应。运行 `astro dev` 时，Vite 的 CORS 中间件会先处理 `OPTIONS` 并返回 `204`。
 
 ## 上游与 KV 校验
 

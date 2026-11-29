@@ -165,6 +165,22 @@ describe("isSameOriginRequest", () => {
     if (origin !== undefined) headers.set("Origin", origin);
     expect(isSameOriginRequest(new Request(`${pageOrigin}/api/rates?symbols=CNY`, { headers }))).toBe(allowed);
   });
+
+  it.each([
+    [undefined, `${pageOrigin}/calculator`, undefined, true],
+    [undefined, `${pageOrigin}/calculator`, pageOrigin, true],
+    [undefined, `${pageOrigin}/calculator`, "null", false],
+    [undefined, "https://elsewhere.example/", undefined, false],
+    [undefined, "invalid", undefined, false],
+    ["same-site", `${pageOrigin}/calculator`, undefined, false],
+    ["", `${pageOrigin}/calculator`, undefined, false],
+    ["same-origin", "https://elsewhere.example/", undefined, true],
+  ] as const)("checks fallback with Sec-Fetch-Site %s, Referer %s, Origin %s", (site, referer, origin, allowed) => {
+    const headers = new Headers({ Referer: referer });
+    if (site !== undefined) headers.set("Sec-Fetch-Site", site);
+    if (origin !== undefined) headers.set("Origin", origin);
+    expect(isSameOriginRequest(new Request(`${pageOrigin}/api/currencies`, { headers }))).toBe(allowed);
+  });
 });
 
 describe("rateResponseHeaders", () => {
@@ -172,9 +188,9 @@ describe("rateResponseHeaders", () => {
     ["miss", 3_600, "private, max-age=300"],
     ["hit", 100, "private, max-age=100"],
     ["hit", 100.9, "private, max-age=100"],
-    ["hit", 0.9, "no-cache"],
-    ["hit", 0, "no-cache"],
-    ["miss", -1, "no-cache"],
+    ["hit", 0.9, "private, no-cache"],
+    ["hit", 0, "private, no-cache"],
+    ["miss", -1, "private, no-cache"],
     ["stale", 3_600, "no-store"],
   ] as const)("uses %s with %s seconds of freshness remaining", (cacheStatus, seconds, header) => {
     const cachedAt = now - RATE_FRESHNESS_MS + seconds * 1_000;
@@ -182,7 +198,7 @@ describe("rateResponseHeaders", () => {
 
     const headers = new Headers(rateResponseHeaders(result, now));
     expect(headers.get("Cache-Control")).toBe(header);
-    expect(headers.get("Vary")).toBe("Sec-Fetch-Site, Origin");
+    expect(headers.get("Vary")).toBe("Sec-Fetch-Site, Origin, Referer");
   });
 });
 

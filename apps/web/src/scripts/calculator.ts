@@ -38,6 +38,7 @@ const results = setupResults({
   getState: () => availableCurrencies.size > 0 ? {
     rateTable: Object.fromEntries(ratesClient.rates),
     isRateLoading: ratesClient.isLoading,
+    isRateFailed: ratesClient.isFailed,
     currentInputCurrency: preferences.inputCurrency,
     targets: workingTargets(),
     implicit: preferences.targetCurrencies.length === 0,

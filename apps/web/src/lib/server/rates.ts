@@ -64,9 +64,15 @@ export function selectRates(
 }
 
 export function isSameOriginRequest(request: Request): boolean {
+  const requestOrigin = new URL(request.url).origin;
   const origin = request.headers.get("Origin");
-  return request.headers.get("Sec-Fetch-Site") === "same-origin" &&
-    (origin === null || origin === new URL(request.url).origin);
+  if (origin !== null && origin !== requestOrigin) return false;
+
+  const site = request.headers.get("Sec-Fetch-Site");
+  if (site !== null) return site === "same-origin";
+
+  const referer = request.headers.get("Referer");
+  return referer !== null && URL.parse(referer)?.origin === requestOrigin;
 }
 
 interface GetExchangeRatesOptions {
@@ -154,30 +160,15 @@ function rateCacheControl(result: ExchangeRateResult, now: number): string {
 
   const remaining = Math.floor((result.cachedAt + RATE_FRESHNESS_MS - now) / 1_000);
   const maxAge = Math.min(300, Math.max(0, remaining));
-  return maxAge === 0 ? "no-cache" : `private, max-age=${maxAge}`;
+  return maxAge === 0 ? "private, no-cache" : `private, max-age=${maxAge}`;
 }
 
 export function rateResponseHeaders(result: ExchangeRateResult, now: number): HeadersInit {
   return {
     "Cache-Control": rateCacheControl(result, now),
     "Content-Type": "application/json; charset=utf-8",
-    Vary: "Sec-Fetch-Site, Origin",
+    Vary: "Sec-Fetch-Site, Origin, Referer",
   };
-}
-
-export function rateErrorResponse(status: number, error: string, message?: string): Response {
-  return Response.json(message === undefined ? { error } : { error, message }, {
-    status,
-    headers: {
-      "Cache-Control": "no-store",
-      "Content-Type": "application/json; charset=utf-8",
-    },
-  });
-}
-
-export function ratesUnavailableResponse(error: unknown): Response {
-  console.error("Unable to serve exchange rates.", error);
-  return rateErrorResponse(503, "rates_unavailable", "Exchange rates are temporarily unavailable.");
 }
 
 async function readCachedRates(cache: RateCache, now: number): Promise<CachedRateTable | null> {

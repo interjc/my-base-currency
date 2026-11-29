@@ -30,6 +30,7 @@ interface RateClientOptions {
 
 type RatesView = "loading" | "ready" | "error" | "refresh-error";
 type RefreshOutcome = Parameters<typeof planRateRefresh>[0];
+type SymbolOutcome = RefreshOutcome | { status: "table-changed" };
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const CURRENCIES_REFRESH_MS = 60 * 60_000;
@@ -93,15 +94,21 @@ export function setupRatesClient({ t, getIntlLocale, getNeededCodes, onCurrencie
   const retryRefreshButton = required<HTMLButtonElement>("#retry-refresh");
 
   const rates = new Map<string, number>();
+  const unsupportedSymbols = new Set<string>();
+  const failedSymbols = new Set<string>();
   let lastRatesPayload: Omit<RatesApiResponse, "rates" | "missing"> | null = null;
-  let hasCurrencyList = false;
-  let currenciesRequestedAt: number | undefined;
+  let currencyListLoadedAt: number | undefined;
   let ratesView: RatesView = "loading";
   let hasStaleRates = false;
   let settledSymbols: Set<string> | null = null;
   let refreshTimer: number | undefined;
   let refreshPlan: ReturnType<typeof planRateRefresh> | null = null;
   let lastAnnouncedStatus = syncStatus.textContent;
+
+  function announceStatus(status: string): void {
+    if (syncStatus.textContent !== status) syncStatus.textContent = status;
+    lastAnnouncedStatus = status;
+  }
 
   function renderRateStatus(preserveAnnouncement = false): void {
     const stale = ratesView === "ready" && hasStaleRates;
@@ -131,27 +138,29 @@ export function setupRatesClient({ t, getIntlLocale, getNeededCodes, onCurrencie
       sourceNoteStatus.textContent = t(stale ? "sourceNoteStale" : "sourceNoteReady", { time });
     }
     if (preserveAnnouncement && syncStatus.textContent !== lastAnnouncedStatus) return;
-    if (syncStatus.textContent !== status) syncStatus.textContent = status;
-    lastAnnouncedStatus = status;
+    announceStatus(status);
+  }
+
+  function hasSymbol(code: string): boolean {
+    return rates.has(code) || unsupportedSymbols.has(code);
   }
 
   function isLoading(code: string): boolean {
-    return settledSymbols !== null && !settledSymbols.has(code) && !rates.has(code);
+    return settledSymbols !== null && !settledSymbols.has(code) && !hasSymbol(code);
   }
 
   async function loadCurrencies(): Promise<void> {
-    currenciesRequestedAt = performance.now();
     try {
-      const { payload } = await fetchJson("/api/currencies", hasCurrencyList ? "no-cache" : "default");
+      const { payload } = await fetchJson("/api/currencies", currencyListLoadedAt === undefined ? "default" : "no-cache");
       if (!isCurrenciesApiResponse(payload)) throw new Error("Invalid currencies response");
-      hasCurrencyList = true;
+      currencyListLoadedAt = performance.now();
       onCurrencies(payload.currencies);
     } catch {
       // Keep the existing list when a background catalogue refresh fails.
     }
   }
 
-  async function loadSymbols(symbols: string[], settled: Set<string>): Promise<RefreshOutcome> {
+  async function loadSymbols(symbols: string[], replaceTable: boolean): Promise<SymbolOutcome> {
     try {
       const { payload, date } = await fetchJson(
         `/api/rates?symbols=${symbols.join(",")}`,
@@ -160,72 +169,119 @@ export function setupRatesClient({ t, getIntlLocale, getNeededCodes, onCurrencie
       if (!isRatesApiResponse(payload, symbols)) throw new Error("Invalid rates response");
 
       const { rates: received, missing, ...metadata } = payload;
+      const tableChanged = lastRatesPayload && (
+        lastRatesPayload.cachedAt !== metadata.cachedAt ||
+        lastRatesPayload.sourceUpdatedAt !== metadata.sourceUpdatedAt
+      );
+      if (tableChanged) {
+        if (!replaceTable) return { status: "table-changed" };
+        rates.clear();
+        unsupportedSymbols.clear();
+        failedSymbols.clear();
+      }
+
       lastRatesPayload = metadata;
-      for (const [code, rate] of Object.entries(received)) rates.set(code, rate);
-      for (const code of missing) rates.delete(code);
+      for (const code of symbols) failedSymbols.delete(code);
+      for (const [code, rate] of Object.entries(received)) {
+        rates.set(code, rate);
+        unsupportedSymbols.delete(code);
+      }
+      for (const code of missing) {
+        rates.delete(code);
+        unsupportedSymbols.add(code);
+      }
       return { status: payload.cacheStatus, cachedAt: payload.cachedAt, responseDate: date };
     } catch {
+      for (const code of symbols) {
+        if (!hasSymbol(code)) failedSymbols.add(code);
+      }
       return { status: "failed" };
-    } finally {
-      for (const code of symbols) settled.add(code);
-      onRatesChange();
     }
   }
 
   async function syncRates(mode: "needed" | "refresh" | "retry"): Promise<void> {
-    if (settledSymbols) return;
     const codes = mode === "needed"
-      ? getRateSymbols(getNeededCodes(), (code) => rates.has(code))
+      ? getRateSymbols(getNeededCodes(), hasSymbol)
       : getNeededCodes();
     if (codes.length === 0) return;
+    if (settledSymbols) {
+      if (mode === "needed" && codes.some(isLoading)) announceStatus(t("waitingRates"));
+      return;
+    }
 
     const settled = new Set<string>();
     settledSymbols = settled;
-    const previousView = ratesView;
     window.clearTimeout(refreshTimer);
     retryRatesButton.disabled = true;
     retryRefreshButton.disabled = true;
-    if (!lastRatesPayload || !hasCurrencyList) {
+    if (!lastRatesPayload || currencyListLoadedAt === undefined) {
       ratesView = "loading";
       renderRateStatus();
+    } else if (mode === "needed") {
+      announceStatus(t("waitingRates"));
     }
     onRatesChange();
 
     const shouldLoadCurrencies = mode !== "needed" && (
-      currenciesRequestedAt === undefined ||
-      performance.now() - currenciesRequestedAt >= CURRENCIES_REFRESH_MS ||
-      (mode === "retry" && !hasCurrencyList)
+      currencyListLoadedAt === undefined ||
+      performance.now() - currencyListLoadedAt >= CURRENCIES_REFRESH_MS
     );
 
     let outcome: RefreshOutcome = { status: "failed" };
     let sawFailure = false;
     let sawStale = false;
-    async function loadBatches(needed: readonly string[]): Promise<void> {
+    let needsFullRefresh = false;
+    let restarted = false;
+    async function loadBatches(needed: readonly string[], replaceTable = false): Promise<void> {
       for (const symbols of batchRateSymbols(needed)) {
-        outcome = await loadSymbols(symbols, settled);
-        sawFailure ||= outcome.status === "failed";
-        sawStale ||= outcome.status === "stale";
+        const result = await loadSymbols(symbols, replaceTable);
+        if (result.status === "table-changed") {
+          needsFullRefresh = true;
+          return;
+        }
+        replaceTable = false;
+        outcome = result;
+        sawFailure ||= result.status === "failed";
+        sawStale ||= result.status === "stale";
+        for (const code of symbols) settled.add(code);
+        onRatesChange();
       }
     }
 
     try {
-      await Promise.all([loadBatches(codes), shouldLoadCurrencies ? loadCurrencies() : undefined]);
+      await Promise.all([loadBatches(codes, mode !== "needed"), shouldLoadCurrencies ? loadCurrencies() : undefined]);
       // Preferences or the catalogue can change while a request is pending.
       // Reconcile the current selection once per symbol in this sync.
       for (;;) {
-        const missing = getRateSymbols(getNeededCodes(), (code) => rates.has(code) || settled.has(code));
+        if (needsFullRefresh) {
+          if (restarted) {
+            sawFailure = true;
+            for (const code of getRateSymbols(getNeededCodes(), hasSymbol)) failedSymbols.add(code);
+            break;
+          }
+          restarted = true;
+          needsFullRefresh = false;
+          sawFailure = false;
+          sawStale = false;
+          settled.clear();
+          // Keep the displayed table until a full response can replace it.
+          await loadBatches(getNeededCodes(), true);
+          continue;
+        }
+        const missing = getRateSymbols(getNeededCodes(), (code) => hasSymbol(code) || settled.has(code));
         if (missing.length === 0) break;
         await loadBatches(missing);
       }
 
+      const hasCurrencyList = currencyListLoadedAt !== undefined;
       if (sawFailure || !hasCurrencyList) outcome = { status: "failed" };
       else if (sawStale) outcome = { status: "stale" };
 
-      hasStaleRates = sawStale || (hasStaleRates && (mode === "needed" || outcome.status === "failed"));
+      const didFullRefresh = mode !== "needed" || restarted;
+      hasStaleRates = sawStale || (hasStaleRates && (!didFullRefresh || outcome.status === "failed"));
       ratesView = outcome.status === "failed"
         ? lastRatesPayload && hasCurrencyList ? "refresh-error" : "error"
         : "ready";
-      if (mode === "needed" && previousView === "refresh-error") ratesView = previousView;
       if (lastRatesPayload) {
         const nextPlan = planRateRefresh(
           outcome,
@@ -234,7 +290,7 @@ export function setupRatesClient({ t, getIntlLocale, getNeededCodes, onCurrencie
           Math.random(),
         );
         // Adding a fresh rate must not postpone a refresh already due for loaded rates.
-        if (mode !== "needed" || !refreshPlan || nextPlan.consecutiveFailures > 0 || nextPlan.dueAt < refreshPlan.dueAt) {
+        if (didFullRefresh || !refreshPlan || nextPlan.consecutiveFailures > 0 || nextPlan.dueAt < refreshPlan.dueAt) {
           refreshPlan = nextPlan;
         }
       }
@@ -269,6 +325,7 @@ export function setupRatesClient({ t, getIntlLocale, getNeededCodes, onCurrencie
   return {
     rates: rates as ReadonlyMap<string, number>,
     isLoading,
+    isFailed: (code: string) => failedSymbols.has(code),
     loadRates,
     loadNeededRates: () => syncRates("needed"),
     renderRateStatus,
