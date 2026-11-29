@@ -8,7 +8,7 @@ nvm use
 pnpm install
 ```
 
-`.nvmrc` 固定 Node 24.19.0。根目录 pnpm workspace 只负责编排，Web 依赖属于 `apps/web`，仓库只保留根目录一个 lockfile。
+`.nvmrc` 固定 Node 24 大版本（任意 24.x，需满足 `engines` 的 `>=24.19.0 <25`）。根目录 pnpm workspace 只负责编排，Web 依赖属于 `apps/web`，仓库只保留根目录一个 lockfile。
 
 ## 本地开发
 

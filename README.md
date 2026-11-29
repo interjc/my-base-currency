@@ -6,7 +6,7 @@
 
 ## 快速开始
 
-项目固定使用 nvm 管理的 Node 24.19.0：
+项目使用 nvm 管理的 Node 24（`.nvmrc` 写的是大版本，任意 24.x ≥ 24.19.0 即可）：
 
 ```bash
 source ~/.nvm/nvm.sh
