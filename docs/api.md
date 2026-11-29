@@ -23,30 +23,34 @@
 
 `cacheStatus` 取值：
 
-- `hit`：KV 中的数据仍处于 1 小时新鲜窗口。
-- `miss`：未命中或已过期，已从上游成功刷新。
-- `stale`：上游刷新失败，返回 48 小时保留窗口内的旧数据。
+- `hit` 表示 KV 数据的缓存年龄大于等于 0 且小于 1 小时。
+- `miss` 表示已从上游成功刷新。缓存年龄达到 1 小时、`cachedAt` 在未来、KV 读取失败或数据无效时，服务端会尝试刷新。同一 Worker isolate 内的并发刷新共享一次上游请求。
+- `stale` 表示上游刷新失败，返回经验证且缓存年龄小于 48 小时的 KV 数据。若 `cachedAt` 在未来但偏差不超过 5 分钟，该数据也可在刷新失败时回退使用。客户端应根据 `cacheStatus` 标明数据状态。
 
-响应包含 `Cache-Control: public, max-age=300, s-maxage=3600, stale-while-revalidate=86400`。客户端仍应根据 `cacheStatus` 展示数据状态。
+`hit` 和 `miss` 响应将距离 `cachedAt` 满 1 小时的剩余时间向下取整为秒，再限制在 0 至 300 秒之间。大于 0 时返回 `Cache-Control: public, max-age=<秒>, s-maxage=<秒>`，等于 0 时返回 `Cache-Control: no-cache`。`stale` 响应使用 `Cache-Control: no-store`。
 
 ### 错误响应
 
 ```json
 {
   "error": "rates_unavailable",
-  "message": "暂时无法获取汇率，请稍后重试。"
+  "message": "Exchange rates are temporarily unavailable."
 }
 ```
 
-当 KV 没有可用旧数据且上游请求失败或 payload 无效时返回 `503`，并使用 `Cache-Control: no-store`。
+当上游请求失败且 KV 无可用回退数据时返回 `503`，并使用 `Cache-Control: no-store`。无效 JSON 或未通过校验的上游响应也视为刷新失败。
 
-## 上游约束
+## 上游与 KV 校验
 
-上游固定为 `https://open.er-api.com/v6/latest/USD`。服务端只缓存满足以下条件的响应：
+上游固定为 `https://open.er-api.com/v6/latest/USD`。服务端要求上游返回成功的 HTTP 状态、有效 JSON、`result === "success"` 和 `base_code === "USD"`。若 `Content-Length` 超过 1,000,000 字节，或读取的正文文本长度超过 1,000,000 个 UTF-16 代码单元，刷新失败。
 
-- `result === "success"`；
-- `base_code === "USD"`；
-- `rates` 是对象，包含正数 `CNY`；
-- 币种代码为 3 位大写字母，汇率为有限正数。
+上游汇率表和 KV 数据使用相同的校验规则。
+
+- `rates` 必须是对象且包含有限正数 `CNY`。若提供 `USD`，值必须为 `1`。缺少 `USD` 时填入 `1`。
+- 仅保留由 3 位大写字母组成的币种代码和有限正数汇率。重建返回的汇率表时也会丢弃未定义的顶层字段。
+- `sourceUpdatedAt` 和 `sourceNextUpdateAt` 必须是整数 Unix 秒。前者最早为 `946684800`（2000-01-01 UTC），最晚为当前时间后 7 天。后者不得早于前者，且最多相差 30 天。端点值均包含在内。
+- KV 的 `baseCode` 必须为 `USD`，`cachedAt` 必须为毫秒时间戳，范围为 `946684800000` 至当前时间后 5 分钟，包含端点。
+
+无效的上游响应不会写入 KV。无效的 KV 数据视为未命中。KV 写入失败时，仍返回已成功刷新的汇率表。
 
 浏览器不得直接请求上游地址。

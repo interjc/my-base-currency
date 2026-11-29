@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   RATE_CACHE_KEY,
@@ -6,6 +6,7 @@ import {
   RATE_RETENTION_SECONDS,
   getExchangeRates,
   parseUpstreamRates,
+  rateCacheControl,
   type CachedRateTable,
   type RateCache,
 } from "./rates";
@@ -36,13 +37,26 @@ const upstreamPayload = {
   time_next_update_unix: 1_800_003_600,
   rates: { USD: 1, CNY: 7.1, EUR: 0.9, INVALID: 8, JPY: -1 },
 };
+const dayInSeconds = 24 * 60 * 60;
+const lastUpdate = upstreamPayload.time_last_update_unix;
+const nextUpdate = upstreamPayload.time_next_update_unix;
+const latestAllowedUpdate = now / 1_000 + 7 * dayInSeconds;
+const invalidTimestamps = [
+  ["an out-of-range last update", 9e12, 9e12],
+  ["a last update before 2000", 946_684_799, nextUpdate],
+  ["a last update over seven days ahead", latestAllowedUpdate + 1, latestAllowedUpdate + 1],
+  ["a fractional last update", lastUpdate + 0.5, nextUpdate],
+  ["a fractional next update", lastUpdate, nextUpdate + 0.5],
+  ["a next update before the last update", lastUpdate, lastUpdate - 1],
+  ["a next update over thirty days after the last update", lastUpdate, lastUpdate + 30 * dayInSeconds + 1],
+] as const;
 
 function cachedRateTable(cachedAt: number): CachedRateTable {
   return {
     baseCode: "USD",
     rates: { USD: 1, CNY: 7, EUR: 0.8 },
-    sourceUpdatedAt: 1_799_996_400,
-    sourceNextUpdateAt: 1_800_003_600,
+    sourceUpdatedAt: lastUpdate,
+    sourceNextUpdateAt: nextUpdate,
     cachedAt,
   };
 }
@@ -66,19 +80,157 @@ describe("parseUpstreamRates", () => {
     expect(() =>
       parseUpstreamRates({ ...upstreamPayload, rates: { USD: 1 } }, now),
     ).toThrow(/valid USD rate table/);
+    expect(() =>
+      parseUpstreamRates({ ...upstreamPayload, result: "error" }, now),
+    ).toThrow(/does not report success/);
+  });
+
+  it("requires USD to equal 1 when provided and fills it in when omitted", () => {
+    expect(() =>
+      parseUpstreamRates({ ...upstreamPayload, rates: { USD: 2, CNY: 7 } }, now),
+    ).toThrow(/valid USD rate table/);
+    const parsed = parseUpstreamRates({ ...upstreamPayload, rates: { CNY: 7 } }, now);
+    expect(parsed.rates).toEqual({ USD: 1, CNY: 7 });
+  });
+
+  it.each(invalidTimestamps)("rejects %s", (_description, updatedAt, nextUpdateAt) => {
+    expect(() =>
+      parseUpstreamRates({
+        ...upstreamPayload,
+        time_last_update_unix: updatedAt,
+        time_next_update_unix: nextUpdateAt,
+      }, now),
+    ).toThrow(/valid USD rate table/);
+  });
+
+  it.each([
+    [946_684_800, 946_684_800],
+    [latestAllowedUpdate, latestAllowedUpdate + 30 * dayInSeconds],
+  ])("accepts timestamp boundaries %s and %s", (updatedAt, nextUpdateAt) => {
+    const parsed = parseUpstreamRates({
+      ...upstreamPayload,
+      time_last_update_unix: updatedAt,
+      time_next_update_unix: nextUpdateAt,
+    }, now);
+
+    expect(parsed).toMatchObject({ sourceUpdatedAt: updatedAt, sourceNextUpdateAt: nextUpdateAt });
+  });
+});
+
+describe("rateCacheControl", () => {
+  it.each([
+    ["miss", 3_600, "public, max-age=300, s-maxage=300"],
+    ["hit", 100, "public, max-age=100, s-maxage=100"],
+    ["hit", 100.9, "public, max-age=100, s-maxage=100"],
+    ["hit", 0.9, "no-cache"],
+    ["hit", 0, "no-cache"],
+    ["miss", -1, "no-cache"],
+    ["stale", 3_600, "no-store"],
+  ] as const)("uses %s with %s seconds of freshness remaining", (cacheStatus, seconds, header) => {
+    const cachedAt = now - RATE_FRESHNESS_MS + seconds * 1_000;
+    const result = { ...cachedRateTable(cachedAt), cacheStatus };
+
+    expect(rateCacheControl(result, now)).toBe(header);
   });
 });
 
 describe("getExchangeRates", () => {
-  it("returns a fresh KV hit without calling the upstream API", async () => {
+  beforeEach(() => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("returns a KV hit one millisecond before it expires", async () => {
     const cache = new MemoryRateCache();
-    cache.value = cachedRateTable(now - 1_000);
+    cache.value = cachedRateTable(now - RATE_FRESHNESS_MS + 1);
     const fetcher = jsonFetcher(upstreamPayload);
 
     const result = await getExchangeRates(cache, { now, fetcher });
 
     expect(result.cacheStatus).toBe("hit");
     expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("refreshes a KV entry at exactly one hour", async () => {
+    const cache = new MemoryRateCache();
+    cache.value = cachedRateTable(now - RATE_FRESHNESS_MS);
+    const fetcher = jsonFetcher(upstreamPayload);
+
+    await expect(getExchangeRates(cache, { now, fetcher })).resolves.toMatchObject({
+      cacheStatus: "miss",
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns a canonical KV entry with missing USD filled in and invalid fields removed", async () => {
+    const cache = new MemoryRateCache();
+    const stored = cachedRateTable(now);
+    cache.value = {
+      ...stored,
+      rates: { CNY: 7, EUR: 0.8, INVALID: 8, JPY: -1, GBP: Infinity, AUD: "1" },
+      junk: "discard",
+    };
+    const fetcher = jsonFetcher(upstreamPayload);
+
+    await expect(getExchangeRates(cache, { now, fetcher })).resolves.toEqual({
+      ...stored,
+      cacheStatus: "hit",
+    });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("refreshes a KV entry when its USD rate is not 1", async () => {
+    const cache = new MemoryRateCache();
+    cache.value = { ...cachedRateTable(now), rates: { USD: 2, CNY: 7 } };
+    const fetcher = jsonFetcher(upstreamPayload);
+
+    await expect(getExchangeRates(cache, { now, fetcher })).resolves.toMatchObject({
+      cacheStatus: "miss",
+      rates: { USD: 1, CNY: 7.1 },
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(invalidTimestamps)("refreshes a KV entry with %s", async (_description, updatedAt, nextUpdateAt) => {
+    const cache = new MemoryRateCache();
+    cache.value = {
+      ...cachedRateTable(now),
+      sourceUpdatedAt: updatedAt,
+      sourceNextUpdateAt: nextUpdateAt,
+    };
+    const fetcher = jsonFetcher(upstreamPayload);
+
+    await expect(getExchangeRates(cache, { now, fetcher })).resolves.toMatchObject({
+      cacheStatus: "miss",
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([946_684_800_000 - 1, now + 5 * 60_000 + 1])(
+    "does not use KV cached at %s as fallback",
+    async (cachedAt) => {
+      const cache = new MemoryRateCache();
+      cache.value = cachedRateTable(cachedAt);
+
+      await expect(getExchangeRates(cache, {
+        now,
+        fetcher: jsonFetcher({ error: true }, 503),
+      })).rejects.toThrow("currently unavailable");
+    },
+  );
+
+  it("attempts a refresh before using a KV entry five minutes in the future as fallback", async () => {
+    const cache = new MemoryRateCache();
+    cache.value = cachedRateTable(now + 5 * 60_000);
+    const fetcher = jsonFetcher({ error: true }, 503);
+
+    await expect(getExchangeRates(cache, { now, fetcher })).resolves.toMatchObject({
+      cacheStatus: "stale",
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
   it("refreshes and stores a cache miss", async () => {
@@ -97,9 +249,9 @@ describe("getExchangeRates", () => {
     });
   });
 
-  it("uses retained stale data when refresh fails", async () => {
+  it("uses stale data one millisecond before the retention window ends", async () => {
     const cache = new MemoryRateCache();
-    cache.value = cachedRateTable(now - RATE_FRESHNESS_MS - 1);
+    cache.value = cachedRateTable(now - RATE_RETENTION_SECONDS * 1_000 + 1);
 
     const result = await getExchangeRates(cache, {
       now,
@@ -110,9 +262,9 @@ describe("getExchangeRates", () => {
     expect(result.rates.CNY).toBe(7);
   });
 
-  it("fails when both upstream and retained cache are unavailable", async () => {
+  it("fails when the upstream fails and cached data is exactly 48 hours old", async () => {
     const cache = new MemoryRateCache();
-    cache.value = cachedRateTable(now - RATE_RETENTION_SECONDS * 1_000 - 1);
+    cache.value = cachedRateTable(now - RATE_RETENTION_SECONDS * 1_000);
 
     await expect(
       getExchangeRates(cache, {
@@ -120,5 +272,91 @@ describe("getExchangeRates", () => {
         fetcher: jsonFetcher({ error: true }, 503),
       }),
     ).rejects.toThrow("currently unavailable");
+  });
+
+  it("refreshes each simultaneous miss independently", async () => {
+    const cache = new MemoryRateCache();
+    const fetcher = jsonFetcher(upstreamPayload);
+
+    const results = await Promise.all([
+      getExchangeRates(cache, { now, fetcher }),
+      getExchangeRates(cache, { now, fetcher }),
+    ]);
+
+    expect(results.map((result) => result.cacheStatus)).toEqual(["miss", "miss"]);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(cache.putCalls).toHaveLength(2);
+  });
+
+  it("uses each caller's cached data when simultaneous refreshes return invalid JSON", async () => {
+    const cacheWithFallback = new MemoryRateCache();
+    cacheWithFallback.value = cachedRateTable(now - RATE_FRESHNESS_MS);
+    const emptyCache = new MemoryRateCache();
+    const fetcher = vi.fn(async () => new Response("not JSON"));
+
+    const results = await Promise.allSettled([
+      getExchangeRates(cacheWithFallback, { now, fetcher }),
+      getExchangeRates(emptyCache, { now, fetcher }),
+    ]);
+
+    expect(results).toMatchObject([
+      { status: "fulfilled", value: { cacheStatus: "stale", rates: { CNY: 7 } } },
+      {
+        status: "rejected",
+        reason: {
+          message: "Exchange rates are currently unavailable.",
+          cause: expect.any(SyntaxError),
+        },
+      },
+    ]);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(cacheWithFallback.putCalls).toHaveLength(0);
+    expect(emptyCache.putCalls).toHaveLength(0);
+
+    await expect(getExchangeRates(emptyCache, { now, fetcher: jsonFetcher(upstreamPayload) }))
+      .resolves.toMatchObject({ cacheStatus: "miss" });
+  });
+
+  it("refreshes when the KV read fails", async () => {
+    const cache = new MemoryRateCache();
+    vi.spyOn(cache, "get").mockRejectedValueOnce(new Error("KV read failed"));
+    const fetcher = jsonFetcher(upstreamPayload);
+
+    await expect(getExchangeRates(cache, { now, fetcher })).resolves.toMatchObject({
+      cacheStatus: "miss",
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(cache.putCalls).toHaveLength(1);
+  });
+
+  it("returns the fresh response when the KV write fails", async () => {
+    const cache = new MemoryRateCache();
+    vi.spyOn(cache, "put").mockRejectedValueOnce(new Error("KV write failed"));
+
+    await expect(getExchangeRates(cache, { now, fetcher: jsonFetcher(upstreamPayload) }))
+      .resolves.toMatchObject({ cacheStatus: "miss", rates: { CNY: 7.1 } });
+    expect(cache.value).toBeNull();
+  });
+
+  it("rejects an oversized Content-Length before reading the upstream body", async () => {
+    const cache = new MemoryRateCache();
+    const response = new Response(JSON.stringify(upstreamPayload), {
+      headers: { "Content-Length": "1000001" },
+    });
+    const readBody = vi.spyOn(response, "text");
+
+    await expect(getExchangeRates(cache, { now, fetcher: async () => response }))
+      .rejects.toMatchObject({ cause: { message: "The upstream response is too large." } });
+    expect(readBody).not.toHaveBeenCalled();
+    expect(cache.putCalls).toHaveLength(0);
+  });
+
+  it("rejects an oversized upstream body with no Content-Length", async () => {
+    const cache = new MemoryRateCache();
+    const fetcher = jsonFetcher({ ...upstreamPayload, padding: "x".repeat(1_000_000) });
+
+    await expect(getExchangeRates(cache, { now, fetcher }))
+      .rejects.toMatchObject({ cause: { message: "The upstream response is too large." } });
+    expect(cache.putCalls).toHaveLength(0);
   });
 });

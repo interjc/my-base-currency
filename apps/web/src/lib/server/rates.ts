@@ -3,6 +3,11 @@ export const RATE_CACHE_KEY = "rates:usd:v1";
 export const RATE_FRESHNESS_MS = 60 * 60 * 1_000;
 export const RATE_RETENTION_SECONDS = 48 * 60 * 60;
 
+const MIN_UNIX_TIMESTAMP = 946_684_800;
+const SECONDS_PER_DAY = 24 * 60 * 60;
+const MAX_CACHE_CLOCK_SKEW_MS = 5 * 60 * 1_000;
+const MAX_UPSTREAM_BODY_LENGTH = 1_000_000;
+
 export interface RateCache {
   get<T>(key: string, type: "json"): Promise<T | null>;
   put(
@@ -38,7 +43,7 @@ function isPositiveFiniteNumber(value: unknown): value is number {
 }
 
 function normalizeRates(value: unknown): Record<string, number> | null {
-  if (!isRecord(value)) {
+  if (!isRecord(value) || (Object.hasOwn(value, "USD") && value.USD !== 1)) {
     return null;
   }
 
@@ -52,42 +57,26 @@ function normalizeRates(value: unknown): Record<string, number> | null {
   return isPositiveFiniteNumber(rates.CNY) ? rates : null;
 }
 
-function isCachedRateTable(value: unknown): value is CachedRateTable {
-  if (!isRecord(value)) {
-    return false;
-  }
-
-  return (
-    value.baseCode === "USD" &&
-    normalizeRates(value.rates) !== null &&
-    typeof value.sourceUpdatedAt === "number" &&
-    Number.isFinite(value.sourceUpdatedAt) &&
-    typeof value.sourceNextUpdateAt === "number" &&
-    Number.isFinite(value.sourceNextUpdateAt) &&
-    typeof value.cachedAt === "number" &&
-    Number.isFinite(value.cachedAt)
-  );
+function isNumberInRange(value: unknown, min: number, max: number): value is number {
+  return typeof value === "number" && value >= min && value <= max;
 }
 
-export function parseUpstreamRates(value: unknown, cachedAt: number): CachedRateTable {
-  if (!isRecord(value)) {
-    throw new Error("The upstream response is not an object.");
+function normalizeRateTable(value: unknown, now: number): CachedRateTable | null {
+  if (!isRecord(value) || value.baseCode !== "USD") {
+    return null;
   }
 
   const rates = normalizeRates(value.rates);
-  if (value.result !== "success" || value.base_code !== "USD" || !rates) {
-    throw new Error("The upstream response does not contain a valid USD rate table.");
-  }
-
-  const sourceUpdatedAt = value.time_last_update_unix;
-  const sourceNextUpdateAt = value.time_next_update_unix;
+  const { sourceUpdatedAt, sourceNextUpdateAt, cachedAt } = value;
   if (
-    typeof sourceUpdatedAt !== "number" ||
-    !Number.isFinite(sourceUpdatedAt) ||
-    typeof sourceNextUpdateAt !== "number" ||
-    !Number.isFinite(sourceNextUpdateAt)
+    !rates ||
+    !isNumberInRange(sourceUpdatedAt, MIN_UNIX_TIMESTAMP, now / 1_000 + 7 * SECONDS_PER_DAY) ||
+    !Number.isInteger(sourceUpdatedAt) ||
+    !isNumberInRange(sourceNextUpdateAt, sourceUpdatedAt, sourceUpdatedAt + 30 * SECONDS_PER_DAY) ||
+    !Number.isInteger(sourceNextUpdateAt) ||
+    !isNumberInRange(cachedAt, MIN_UNIX_TIMESTAMP * 1_000, now + MAX_CACHE_CLOCK_SKEW_MS)
   ) {
-    throw new Error("The upstream response is missing update timestamps.");
+    return null;
   }
 
   return {
@@ -99,14 +88,79 @@ export function parseUpstreamRates(value: unknown, cachedAt: number): CachedRate
   };
 }
 
-async function readCachedRates(cache: RateCache): Promise<CachedRateTable | null> {
+export function parseUpstreamRates(value: unknown, cachedAt: number): CachedRateTable {
+  if (!isRecord(value) || value.result !== "success") {
+    throw new Error("The upstream response does not report success.");
+  }
+
+  const table = normalizeRateTable({
+    baseCode: value.base_code,
+    rates: value.rates,
+    sourceUpdatedAt: value.time_last_update_unix,
+    sourceNextUpdateAt: value.time_next_update_unix,
+    cachedAt,
+  }, cachedAt);
+  if (!table) {
+    throw new Error("The upstream response does not contain a valid USD rate table.");
+  }
+
+  return table;
+}
+
+export function rateCacheControl(result: ExchangeRateResult, now: number): string {
+  if (result.cacheStatus === "stale") {
+    return "no-store";
+  }
+
+  const remaining = Math.floor((result.cachedAt + RATE_FRESHNESS_MS - now) / 1_000);
+  const maxAge = Math.min(300, Math.max(0, remaining));
+  return maxAge === 0 ? "no-cache" : `public, max-age=${maxAge}, s-maxage=${maxAge}`;
+}
+
+async function readCachedRates(cache: RateCache, now: number): Promise<CachedRateTable | null> {
   try {
     const value = await cache.get<unknown>(RATE_CACHE_KEY, "json");
-    return isCachedRateTable(value) ? value : null;
+    return normalizeRateTable(value, now);
   } catch (error) {
     console.error("Unable to read the exchange-rate cache.", error);
     return null;
   }
+}
+
+async function refreshRates(
+  cache: RateCache,
+  fetcher: typeof fetch,
+  now: number,
+): Promise<CachedRateTable> {
+  const response = await fetcher(UPSTREAM_RATES_URL, {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(8_000),
+  });
+
+  if (!response.ok) {
+    throw new Error(`The upstream service returned HTTP ${response.status}.`);
+  }
+
+  if (Number(response.headers.get("content-length")) > MAX_UPSTREAM_BODY_LENGTH) {
+    throw new Error("The upstream response is too large.");
+  }
+
+  const body = await response.text();
+  if (body.length > MAX_UPSTREAM_BODY_LENGTH) {
+    throw new Error("The upstream response is too large.");
+  }
+
+  const fresh = parseUpstreamRates(JSON.parse(body), now);
+
+  try {
+    await cache.put(RATE_CACHE_KEY, JSON.stringify(fresh), {
+      expirationTtl: RATE_RETENTION_SECONDS,
+    });
+  } catch (error) {
+    console.error("Unable to update the exchange-rate cache.", error);
+  }
+
+  return fresh;
 }
 
 export async function getExchangeRates(
@@ -114,8 +168,7 @@ export async function getExchangeRates(
   options: GetExchangeRatesOptions = {},
 ): Promise<ExchangeRateResult> {
   const now = options.now ?? Date.now();
-  const fetcher = options.fetcher ?? fetch;
-  const cached = await readCachedRates(cache);
+  const cached = await readCachedRates(cache, now);
   const cacheAge = cached ? now - cached.cachedAt : Number.POSITIVE_INFINITY;
 
   if (cached && cacheAge >= 0 && cacheAge < RATE_FRESHNESS_MS) {
@@ -123,33 +176,19 @@ export async function getExchangeRates(
   }
 
   try {
-    const response = await fetcher(UPSTREAM_RATES_URL, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(8_000),
-    });
-
-    if (!response.ok) {
-      throw new Error(`The upstream service returned HTTP ${response.status}.`);
-    }
-
-    const fresh = parseUpstreamRates(await response.json(), now);
-
-    try {
-      await cache.put(RATE_CACHE_KEY, JSON.stringify(fresh), {
-        expirationTtl: RATE_RETENTION_SECONDS,
-      });
-    } catch (error) {
-      console.error("Unable to update the exchange-rate cache.", error);
-    }
-
+    // Refreshes are intentionally not coalesced through a module-level promise:
+    // Workers ties I/O to the request that started it, so a shared promise can
+    // stall or cancel other requests. Traffic is low and duplicate KV writes of
+    // the same validated table are harmless.
+    const fresh = await refreshRates(cache, options.fetcher ?? fetch, now);
     return { ...fresh, cacheStatus: "miss" };
   } catch (error) {
-    const withinRetention =
-      cached && cacheAge >= 0 && cacheAge < RATE_RETENTION_SECONDS * 1_000;
-
-    if (cached && withinRetention) {
-      console.error("Using stale exchange rates after an upstream failure.", error);
-      return { ...cached, cacheStatus: "stale" };
+    if (cached) {
+      const staleAge = now - cached.cachedAt;
+      if (staleAge >= -MAX_CACHE_CLOCK_SKEW_MS && staleAge < RATE_RETENTION_SECONDS * 1_000) {
+        console.error("Using stale exchange rates after an upstream failure.", error);
+        return { ...cached, cacheStatus: "stale" };
+      }
     }
 
     throw new Error("Exchange rates are currently unavailable.", { cause: error });

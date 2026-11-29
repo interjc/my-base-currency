@@ -1,7 +1,7 @@
 import { env } from "cloudflare:workers";
 import type { APIRoute } from "astro";
 
-import { getExchangeRates } from "../../lib/server/rates";
+import { getExchangeRates, rateCacheControl } from "../../lib/server/rates";
 
 export const GET = (async () => {
   try {
@@ -9,8 +9,7 @@ export const GET = (async () => {
 
     return Response.json(result, {
       headers: {
-        "Cache-Control":
-          "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400",
+        "Cache-Control": rateCacheControl(result, Date.now()),
         "Content-Type": "application/json; charset=utf-8",
       },
     });
@@ -20,7 +19,7 @@ export const GET = (async () => {
     return Response.json(
       {
         error: "rates_unavailable",
-        message: "暂时无法获取汇率，请稍后重试。",
+        message: "Exchange rates are temporarily unavailable.",
       },
       {
         status: 503,
