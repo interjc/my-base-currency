@@ -2,7 +2,7 @@
 
 一个 Minecraft 风格的即时汇率换算器：输入一个金额，马上看到它在你熟悉的本位币中值多少。
 
-当前 MVP 使用 Astro 7、Cloudflare Workers 与 Workers KV。浏览器只请求项目自己的 `/api/rates`，服务端从 [ExchangeRate-API 免费端点](https://www.exchangerate-api.com/docs/free) 获取以 USD 为基准的汇率，并将结果按 1 小时新鲜度缓存在 KV 中。
+当前 MVP 使用 Astro 7、Cloudflare Workers 与 Workers KV。浏览器通过同源的 `/api/currencies` 获取币种代码，并通过 `/api/rates?symbols=…` 获取换算所需的 USD 基准汇率。服务端从 ExchangeRate-API 免费端点获取完整数据，保存在 KV 中，新鲜度为 1 小时。[ExchangeRate-API 免费端点](https://www.exchangerate-api.com/docs/free)
 
 ## 快速开始
 

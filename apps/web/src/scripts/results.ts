@@ -4,6 +4,7 @@ import { required, type Translator } from "./dom";
 
 interface ResultState {
   rateTable: RateTable;
+  isRateLoading: (code: string) => boolean;
   currentInputCurrency: string;
   targets: string[];
   implicit: boolean;
@@ -80,7 +81,7 @@ export function setupResults({
     const state = getState();
     if (!state) return;
 
-    const { rateTable, currentInputCurrency, targets, implicit } = state;
+    const { rateTable, isRateLoading, currentInputCurrency, targets, implicit } = state;
     const amount = readAmount();
     const intlLocale = getIntlLocale();
     const active = document.activeElement;
@@ -92,6 +93,8 @@ export function setupResults({
       const item = document.createElement("li");
       item.className = `result-card tone-${(index % 5) + 1}`;
       item.dataset.currency = code;
+      const loading = isRateLoading(currentInputCurrency) || isRateLoading(code);
+      item.classList.toggle("is-loading", loading);
 
       const codeElement = document.createElement("span");
       codeElement.className = "result-code";
@@ -111,9 +114,11 @@ export function setupResults({
 
       const rateElement = document.createElement("small");
       const oneUnit = convertAmount(1, currentInputCurrency, code, rateTable);
-      rateElement.textContent = oneUnit === null
-        ? t("rateUnavailable")
-        : formatUnitRate(oneUnit, currentInputCurrency, code, intlLocale);
+      rateElement.textContent = loading
+        ? t("waitingRates")
+        : oneUnit === null
+          ? t("rateUnavailable")
+          : formatUnitRate(oneUnit, currentInputCurrency, code, intlLocale);
       item.append(codeElement, valueElement, rateElement);
       fragment.append(item);
 

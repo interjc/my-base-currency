@@ -1,9 +1,8 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
 
 const preferencesKey = "base-money.preferences.v1";
 
 const ratePayload = {
-  baseCode: "USD",
   rates: {
     USD: 1,
     CNY: 7,
@@ -13,21 +12,161 @@ const ratePayload = {
     AUD: 1.5,
     CAD: 1.35,
   },
+  baseCode: "USD",
   sourceUpdatedAt: 1_800_000_000,
   sourceNextUpdateAt: 1_800_003_600,
   cacheStatus: "hit",
 };
+
+const ratesUrl = (url: URL) => url.pathname === "/api/rates";
+const currenciesUrl = "**/api/currencies";
+
+function requestSymbols(url: string): string[] {
+  return new URL(url).searchParams.get("symbols")?.split(",") ?? [];
+}
+
+function fulfillRates(route: Route, {
+  rates = ratePayload.rates as Record<string, number>,
+  cachedAt = Date.now(),
+  cacheStatus = ratePayload.cacheStatus,
+} = {}) {
+  const symbols = requestSymbols(route.request().url());
+  expect(symbols.length).toBeGreaterThan(0);
+  expect(new Set(symbols.filter((code) => code !== "USD")).size).toBeLessThanOrEqual(6);
+  const requested = symbols.filter((code) => code !== "USD");
+  return route.fulfill({
+    json: {
+      ...ratePayload,
+      rates: {
+        USD: 1,
+        ...Object.fromEntries(requested.filter((code) => Object.hasOwn(rates, code)).map((code) => [code, rates[code]])),
+      },
+      missing: requested.filter((code) => !Object.hasOwn(rates, code)),
+      cachedAt,
+      cacheStatus,
+    },
+  });
+}
+
+function fulfillCurrencies(route: Route, codes = Object.keys(ratePayload.rates)) {
+  return route.fulfill({
+    json: {
+      baseCode: ratePayload.baseCode,
+      currencies: [...codes].sort(),
+      sourceUpdatedAt: ratePayload.sourceUpdatedAt,
+      cachedAt: Date.now(),
+      cacheStatus: ratePayload.cacheStatus,
+    },
+  });
+}
 
 function readPreferences(page: Page): Promise<string | null> {
   return page.evaluate((key) => localStorage.getItem(key), preferencesKey);
 }
 
 test.beforeEach(async ({ page }) => {
-  await page.route("**/api/rates", async (route) => {
-    await route.fulfill({ json: { ...ratePayload, cachedAt: Date.now() } });
-  });
+  await page.route(currenciesUrl, (route) => fulfillCurrencies(route));
+  await page.route(ratesUrl, (route) => fulfillRates(route));
   await page.goto("/");
-  await expect(page.locator("[data-result-value]")).toBeVisible();
+  await expect(page.locator("[data-result-value]")).toHaveAttribute("data-raw-value", "700");
+});
+
+test("requests only the input and effective targets alongside the currency list", async ({ page }) => {
+  const catalogue = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route(currenciesUrl, async (route) => {
+    catalogue.resolve();
+    await release.promise;
+    await fulfillCurrencies(route);
+  }, { times: 1 });
+
+  const requested = page.waitForRequest((request) => ratesUrl(new URL(request.url())));
+  try {
+    await page.reload();
+    await catalogue.promise;
+    expect(requestSymbols((await requested).url())).toEqual(["CNY", "USD"]);
+  } finally {
+    release.resolve();
+  }
+  await expect(page.locator("[data-result-value]")).toHaveAttribute("data-raw-value", "700");
+});
+
+test("requests only the newly selected input currency", async ({ page }) => {
+  const requested: string[][] = [];
+  page.on("request", (request) => {
+    if (ratesUrl(new URL(request.url()))) requested.push(requestSymbols(request.url()));
+  });
+
+  await page.locator("#input-currency").selectOption("JPY");
+  await expect(page.getByText("1 JPY ≈")).toBeVisible();
+  await expect(page.locator('[data-currency="CNY"] [data-result-value]')).not.toHaveAttribute("data-raw-value", "");
+  expect(requested).toEqual([["JPY"]]);
+});
+
+test("picks up a new target while the selected input rate is pending", async ({ page }) => {
+  const requested: string[][] = [];
+  const release = Promise.withResolvers<void>();
+  await page.route(ratesUrl, async (route) => {
+    const symbols = requestSymbols(route.request().url());
+    requested.push(symbols);
+    if (symbols.includes("JPY")) await release.promise;
+    await fulfillRates(route);
+  });
+
+  const euro = page.locator('#result-list [data-currency="EUR"]');
+  try {
+    await page.locator("#input-currency").selectOption("JPY");
+    await page.locator("#add-target").click();
+    await page.locator('.add-currency-choice[data-currency="EUR"]').click();
+    await expect(euro).toHaveClass(/is-loading/);
+  } finally {
+    release.resolve();
+  }
+
+  await expect(euro.locator("[data-result-value]")).toHaveAttribute("data-raw-value", "0.6");
+  expect(requested).toEqual([["JPY"], ["EUR"]]);
+});
+
+test("shows loading for a new target and keeps existing results if its request fails", async ({ page }) => {
+  const requested = Promise.withResolvers<string[]>();
+  const release = Promise.withResolvers<void>();
+  await page.route(ratesUrl, async (route) => {
+    requested.resolve(requestSymbols(route.request().url()));
+    await release.promise;
+    await route.fulfill({ status: 503, json: { error: "rates_unavailable" } });
+  }, { times: 1 });
+
+  await page.locator("#add-target").click();
+  await page.locator('.add-currency-choice[data-currency="JPY"]').click();
+  const yen = page.locator('#result-list [data-currency="JPY"]');
+  const yuan = page.locator('[data-currency="CNY"] [data-result-value]');
+  try {
+    expect(await requested.promise).toEqual(["JPY"]);
+    await expect(yen).toHaveClass(/is-loading/);
+    await expect(yuan).toHaveAttribute("data-raw-value", "700");
+  } finally {
+    release.resolve();
+  }
+  await expect(yen).not.toHaveClass(/is-loading/);
+  await expect(page.locator("#retry-refresh")).toBeVisible();
+  await expect(yuan).toHaveAttribute("data-raw-value", "700");
+
+  await page.locator("#retry-refresh").click();
+  await expect(yen.locator("[data-result-value]")).toHaveAttribute("data-raw-value", "15000");
+  await expect(page.locator("#retry-refresh")).toBeHidden();
+});
+
+test("stays within six non-USD symbols with five targets and a distinct input", async ({ page }) => {
+  await page.evaluate((key) => {
+    localStorage.setItem(key, JSON.stringify({
+      inputCurrency: "CAD",
+      targetCurrencies: ["CNY", "JPY", "EUR", "GBP", "AUD", "CHF"],
+    }));
+  }, preferencesKey);
+  const requested = page.waitForRequest((request) => ratesUrl(new URL(request.url())));
+  await page.reload();
+  expect(requestSymbols((await requested).url())).toEqual(["AUD", "CAD", "CNY", "EUR", "GBP", "JPY"]);
+  await expect(page.locator("#result-list li")).toHaveCount(5);
 });
 
 test("puts rate freshness into the footer and hides the currency hint", async ({ page }) => {
@@ -257,9 +396,8 @@ test("keeps an unavailable saved target through preference edits and reloads", a
   await page.evaluate((key) => {
     localStorage.setItem(key, JSON.stringify({ inputCurrency: "JPY", targetCurrencies: ["JPY", "EUR"] }));
   }, preferencesKey);
-  await page.route("**/api/rates", (route) => route.fulfill({
-    json: { ...ratePayload, cachedAt: Date.now(), rates: { USD: 1, CNY: 7, EUR: 0.9 } },
-  }), { times: 1 });
+  await page.route(currenciesUrl, (route) => fulfillCurrencies(route, ["USD", "CNY", "EUR"]), { times: 1 });
+  await page.route(ratesUrl, (route) => fulfillRates(route, { rates: { USD: 1, CNY: 7, EUR: 0.9 } }), { times: 1 });
   await page.reload();
   await expect(page.locator('#result-list [data-currency="EUR"]')).toBeVisible();
   await expect(page.locator('#result-list [data-currency="JPY"]')).toHaveCount(0);
@@ -281,9 +419,8 @@ test("restores the default input and keeps unavailable targets when saving the r
   await page.evaluate((key) => {
     localStorage.setItem(key, JSON.stringify({ inputCurrency: "jpy", targetCurrencies: ["jpy", "EUR"] }));
   }, preferencesKey);
-  await page.route("**/api/rates", (route) => route.fulfill({
-    json: { ...ratePayload, cachedAt: Date.now(), rates: { USD: 1, CNY: 7, EUR: 0.9 } },
-  }), { times: 1 });
+  await page.route(currenciesUrl, (route) => fulfillCurrencies(route, ["USD", "CNY", "EUR"]), { times: 1 });
+  await page.route(ratesUrl, (route) => fulfillRates(route, { rates: { USD: 1, CNY: 7, EUR: 0.9 } }), { times: 1 });
   await page.reload();
   await expect(page.locator('#result-list [data-currency="EUR"]')).toBeVisible();
   await page.locator("#open-settings").click();
@@ -301,7 +438,7 @@ test("restores the default input and keeps unavailable targets when saving the r
 });
 
 test("recovers from an initial 503 without losing the typed amount", async ({ page }) => {
-  await page.route("**/api/rates", (route) => route.fulfill({
+  await page.route(ratesUrl, (route) => route.fulfill({
     status: 503, json: { error: "rates_unavailable", message: "Rates unavailable" },
   }), { times: 1 });
   await page.reload();
@@ -315,7 +452,7 @@ test("recovers from an initial 503 without losing the typed amount", async ({ pa
 });
 
 test("times out a stalled rate request and enables Retry", async ({ page }) => {
-  await page.route("**/api/rates", () => {
+  await page.route(ratesUrl, () => {
     // Leave the request pending until the client's deadline aborts it.
   }, { times: 1 });
   await page.reload();
@@ -326,8 +463,9 @@ test("times out a stalled rate request and enables Retry", async ({ page }) => {
 });
 
 test("labels a stale response as cached data", async ({ page }) => {
-  await page.route("**/api/rates", (route) => route.fulfill({
-    json: { ...ratePayload, cachedAt: Date.now() - 3_600_000, cacheStatus: "stale" },
+  await page.route(ratesUrl, (route) => fulfillRates(route, {
+    cachedAt: Date.now() - 3_600_000,
+    cacheStatus: "stale",
   }), { times: 1 });
   await page.reload();
   await expect(page.locator("#sync-signal")).toHaveClass(/is-warning/);
@@ -341,15 +479,12 @@ test("keeps the results when a scheduled rate refresh fails and offers Retry", a
   const now = Date.now();
   await page.clock.install({ time: now });
   let requests = 0;
-  await page.route("**/api/rates", (route) => {
+  await page.route(ratesUrl, (route) => {
     requests += 1;
     if (requests === 2) return route.fulfill({ status: 503, json: { error: "rates_unavailable" } });
-    return route.fulfill({
-      json: {
-        ...ratePayload,
-        cachedAt: requests === 1 ? now : now + 3_606_000,
-        rates: { ...ratePayload.rates, CNY: requests === 1 ? 7 : 8 },
-      },
+    return fulfillRates(route, {
+      cachedAt: requests === 1 ? now : now + 3_606_000,
+      rates: { ...ratePayload.rates, CNY: requests === 1 ? 7 : 8 },
     });
   });
   await page.reload();
@@ -374,17 +509,19 @@ test("refreshes rates on visibility using elapsed time and keeps focus in the ad
   await page.clock.install({ time: now });
   const availableAfter = now + 3_605_000;
   let requests = 0;
-  await page.route("**/api/rates", async (route) => {
+  let currencyRequests = 0;
+  await page.route(currenciesUrl, (route) => {
+    currencyRequests += 1;
+    return fulfillCurrencies(route, currencyRequests <= 2 ? undefined : ["USD", "CNY", "EUR"]);
+  });
+  await page.route(ratesUrl, (route) => {
     requests += 1;
     const rates = requests <= 2
       ? { ...ratePayload.rates, CNY: requests === 1 ? 7 : 9 }
       : { USD: 1, CNY: 10, EUR: 0.9 };
-    await route.fulfill({
-      json: {
-        ...ratePayload,
-        cachedAt: requests === 1 ? now : availableAfter,
-        rates,
-      },
+    return fulfillRates(route, {
+      cachedAt: requests === 1 ? now : availableAfter,
+      rates,
     });
   });
   await page.reload();
@@ -407,6 +544,7 @@ test("refreshes rates on visibility using elapsed time and keeps focus in the ad
   });
   await expect(result).toHaveAttribute("data-raw-value", "900");
   expect(requests).toBe(2);
+  expect(currencyRequests).toBe(2);
   await expect(choice).toBeFocused();
 
   await page.evaluate(() => {
@@ -416,6 +554,7 @@ test("refreshes rates on visibility using elapsed time and keeps focus in the ad
   });
   await expect(result).toHaveAttribute("data-raw-value", "1000");
   await expect(page.locator("#add-currency-search")).toBeFocused();
+  expect(currencyRequests).toBe(3);
 });
 
 test("enforces five target slots and avoids horizontal overflow", async ({ page }) => {

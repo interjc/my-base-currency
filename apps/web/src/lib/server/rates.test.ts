@@ -5,8 +5,11 @@ import {
   RATE_FRESHNESS_MS,
   RATE_RETENTION_SECONDS,
   getExchangeRates,
+  isSameOriginRequest,
+  parseSymbolsParam,
   parseUpstreamRates,
-  rateCacheControl,
+  rateResponseHeaders,
+  selectRates,
   type CachedRateTable,
   type RateCache,
 } from "./rates";
@@ -117,11 +120,58 @@ describe("parseUpstreamRates", () => {
   });
 });
 
-describe("rateCacheControl", () => {
+describe("parseSymbolsParam", () => {
+  it("normalizes, deduplicates and sorts codes, omitting USD", () => {
+    expect(parseSymbolsParam(" jpy , cNy, JPY, usd ")).toEqual(["CNY", "JPY"]);
+    expect(parseSymbolsParam("USD, usd")).toEqual([]);
+  });
+
+  it("allows six distinct non-USD codes plus USD", () => {
+    expect(parseSymbolsParam("USD,CNY,EUR,JPY,GBP,AUD,CAD,CNY")).toEqual(["AUD", "CAD", "CNY", "EUR", "GBP", "JPY"]);
+    expect(parseSymbolsParam("USD,CNY,EUR,JPY,GBP,AUD,CAD,CHF")).toBeNull();
+  });
+
+  it.each([null, "", " ", ",CNY", "CNY,", "US", "US1", "YUAN", "C N Y"])("rejects %s", (value) => {
+    expect(parseSymbolsParam(value)).toBeNull();
+  });
+});
+
+describe("selectRates", () => {
+  const table = cachedRateTable(now).rates;
+
+  it("returns USD and the requested available rates, listing unknown symbols", () => {
+    expect(selectRates(table, ["CNY", "JPY", "ZZZ"])).toEqual({
+      rates: { USD: 1, CNY: 7 },
+      missing: ["JPY", "ZZZ"],
+    });
+    expect(table).toEqual({ USD: 1, CNY: 7, EUR: 0.8 });
+  });
+
+  it("supports a USD-only request", () => {
+    expect(selectRates(table, [])).toEqual({ rates: { USD: 1 }, missing: [] });
+    expect(selectRates({ CNY: 7 }, ["USD"])).toEqual({ rates: { USD: 1 }, missing: [] });
+  });
+});
+
+describe("isSameOriginRequest", () => {
+  const pageOrigin = "https://calculator.example";
+  const origins = [undefined, pageOrigin, "https://other.calculator.example", "http://calculator.example", "null"];
+
+  it.each([undefined, "same-origin", "same-site", "cross-site", "none"].flatMap((site) =>
+    origins.map((origin) => [site, origin, site === "same-origin" && (origin === undefined || origin === pageOrigin)] as const),
+  ))("checks Sec-Fetch-Site %s and Origin %s", (site, origin, allowed) => {
+    const headers = new Headers();
+    if (site !== undefined) headers.set("Sec-Fetch-Site", site);
+    if (origin !== undefined) headers.set("Origin", origin);
+    expect(isSameOriginRequest(new Request(`${pageOrigin}/api/rates?symbols=CNY`, { headers }))).toBe(allowed);
+  });
+});
+
+describe("rateResponseHeaders", () => {
   it.each([
-    ["miss", 3_600, "public, max-age=300, s-maxage=300"],
-    ["hit", 100, "public, max-age=100, s-maxage=100"],
-    ["hit", 100.9, "public, max-age=100, s-maxage=100"],
+    ["miss", 3_600, "private, max-age=300"],
+    ["hit", 100, "private, max-age=100"],
+    ["hit", 100.9, "private, max-age=100"],
     ["hit", 0.9, "no-cache"],
     ["hit", 0, "no-cache"],
     ["miss", -1, "no-cache"],
@@ -130,7 +180,9 @@ describe("rateCacheControl", () => {
     const cachedAt = now - RATE_FRESHNESS_MS + seconds * 1_000;
     const result = { ...cachedRateTable(cachedAt), cacheStatus };
 
-    expect(rateCacheControl(result, now)).toBe(header);
+    const headers = new Headers(rateResponseHeaders(result, now));
+    expect(headers.get("Cache-Control")).toBe(header);
+    expect(headers.get("Vary")).toBe("Sec-Fetch-Site, Origin");
   });
 });
 

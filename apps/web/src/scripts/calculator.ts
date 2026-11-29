@@ -1,6 +1,6 @@
 import {
   DEFAULT_INPUT_CURRENCY,
-  DEFAULT_PREFERENCES,
+  DEFAULT_TARGET_CURRENCY,
   MAX_TARGET_CURRENCIES,
   getEffectiveTargetCurrencies,
   mergePersistedTargets,
@@ -9,7 +9,6 @@ import {
   sanitizeStoredPreferences,
   sortCurrencyCodes,
   type CurrencyPreferences,
-  type RateTable,
 } from "../lib/currency";
 import { setupAmountInput } from "./amount-input";
 import { setupDialogs } from "./dialogs";
@@ -24,8 +23,8 @@ const addTargetButton = required<HTMLButtonElement>("#add-target");
 const syncStatus = required<HTMLElement>("#sync-status");
 
 const storedPreferences = sanitizeStoredPreferences(readRawStorage());
-let preferences: CurrencyPreferences = { ...DEFAULT_PREFERENCES };
-let rates: RateTable | null = null;
+const initialCurrencies = new Set([DEFAULT_TARGET_CURRENCY]);
+let preferences: CurrencyPreferences = { ...storedPreferences };
 let availableCurrencies = new Set<string>();
 
 const language = setupLanguage(refreshCopy, announceStorageError, () => dialogs.isModalOpen());
@@ -36,12 +35,13 @@ const results = setupResults({
   t,
   getIntlLocale,
   currencyName,
-  getState: () => rates && {
-    rateTable: rates,
+  getState: () => availableCurrencies.size > 0 ? {
+    rateTable: Object.fromEntries(ratesClient.rates),
+    isRateLoading: ratesClient.isLoading,
     currentInputCurrency: preferences.inputCurrency,
     targets: workingTargets(),
     implicit: preferences.targetCurrencies.length === 0,
-  },
+  } : null,
   readAmount: amount.read,
   onTargetsChange: persistTargets,
 });
@@ -51,7 +51,7 @@ const dialogs = setupDialogs({
   announce,
   getIntlLocale,
   lookupCurrencyName,
-  isReady: () => rates !== null,
+  isReady: () => availableCurrencies.size > 0,
   getCodes: sortedCurrencyCodes,
   getPreferences: () => preferences,
   workingTargets,
@@ -61,7 +61,13 @@ const dialogs = setupDialogs({
   focusResultPin: results.focusResultPin,
   onSave: saveSettings,
 });
-const ratesClient = setupRatesClient(t, getIntlLocale, applyRates);
+const ratesClient = setupRatesClient({
+  t,
+  getIntlLocale,
+  getNeededCodes: () => [preferences.inputCurrency, ...workingTargets()],
+  onCurrencies: applyCurrencyList,
+  onRatesChange: results.renderResults,
+});
 
 function announce(message: string): void {
   syncStatus.textContent = message;
@@ -81,7 +87,10 @@ function writePreferences(): boolean {
 }
 
 function workingTargets(): string[] {
-  return getEffectiveTargetCurrencies(preferences, availableCurrencies);
+  return getEffectiveTargetCurrencies(
+    preferences,
+    availableCurrencies.size > 0 ? availableCurrencies : initialCurrencies,
+  );
 }
 
 function setStoredTargets(next: readonly string[]): void {
@@ -95,6 +104,7 @@ function setStoredTargets(next: readonly string[]): void {
 
 function persistTargets(next: string[]): void {
   setStoredTargets(next);
+  void ratesClient.loadNeededRates();
   if (!writePreferences()) announceStorageError();
 }
 
@@ -145,9 +155,10 @@ function refreshCopy(): void {
   ratesClient.renderRateStatus();
 }
 
-function applyRates(table: RateTable): void {
-  rates = table;
-  availableCurrencies = new Set(Object.keys(table));
+function applyCurrencyList(codes: string[]): void {
+  if (codes.length === availableCurrencies.size && codes.every((code) => availableCurrencies.has(code))) return;
+
+  availableCurrencies = new Set(codes);
   preferences = resolveUsablePreferences(storedPreferences, availableCurrencies);
   populateSelect(inputCurrencySelect, preferences.inputCurrency);
   results.renderResults();
@@ -161,6 +172,7 @@ function saveSettings(input: string | null, targets: string[]): boolean {
   setStoredTargets(mergeTargetSelection(workingTargets(), targets));
   const saved = writePreferences();
   populateSelect(inputCurrencySelect, preferences.inputCurrency);
+  void ratesClient.loadNeededRates();
   results.renderResults();
   return saved;
 }
@@ -168,6 +180,7 @@ function saveSettings(input: string | null, targets: string[]): boolean {
 inputCurrencySelect.addEventListener("change", () => {
   storedPreferences.inputCurrency = inputCurrencySelect.value;
   preferences = resolveUsablePreferences(storedPreferences, availableCurrencies);
+  void ratesClient.loadNeededRates();
   if (!writePreferences()) announceStorageError();
   renderAmountChange();
 });

@@ -1,10 +1,26 @@
 # Web API
 
-## `GET /api/rates`
+两个端点只接受同源页面请求。请求必须包含 `Sec-Fetch-Site: same-origin`；若包含 `Origin`，该值必须与请求 URL 的源完全一致。
 
-返回供浏览器换算使用的 USD 基准汇率表。
+页面注明汇率来源为 ExchangeRate-API，以满足开放端点的署名要求。完整数据表保存在服务端 KV 中，同源计算器只获取币种代码和当前换算所需的汇率，以遵守上游的再分发限制。
 
-### 成功响应
+## `GET /api/currencies`
+
+返回支持的币种代码，按字母顺序排列，包含 USD。
+
+```json
+{
+  "baseCode": "USD",
+  "currencies": ["CNY", "JPY", "USD"],
+  "sourceUpdatedAt": 1788220951,
+  "cachedAt": 1788250000000,
+  "cacheStatus": "hit"
+}
+```
+
+## `GET /api/rates?symbols=CNY,JPY`
+
+必须提供逗号分隔的 `symbols`。服务端去除每项首尾空白、转为大写并去重，且要求每项都是 3 位英文字母。最多可请求 6 个不同的非 USD 代码。响应始终包含 `USD: 1`，即使请求未指定 USD。有效但当前没有汇率的代码按字母顺序列在 `missing` 中。
 
 ```json
 {
@@ -14,6 +30,7 @@
     "CNY": 6.73,
     "JPY": 159.78
   },
+  "missing": [],
   "sourceUpdatedAt": 1788220951,
   "sourceNextUpdateAt": 1788307901,
   "cachedAt": 1788250000000,
@@ -21,24 +38,25 @@
 }
 ```
 
-`cacheStatus` 取值：
+## 缓存头与数据状态
+
+`sourceUpdatedAt` 和 `sourceNextUpdateAt` 是 Unix 秒，`cachedAt` 是 Unix 毫秒。两个端点均使用相同的 KV 缓存和上游回退逻辑，`cacheStatus` 取值如下。
 
 - `hit` 表示 KV 数据的缓存年龄大于等于 0 且小于 1 小时。
 - `miss` 表示已从上游成功刷新。缓存年龄达到 1 小时、`cachedAt` 在未来、KV 读取失败或数据无效时，服务端会尝试刷新。
 - `stale` 表示上游刷新失败，返回经验证且缓存年龄小于 48 小时的 KV 数据。若 `cachedAt` 在未来但偏差不超过 5 分钟，该数据也可在刷新失败时回退使用。客户端应根据 `cacheStatus` 标明数据状态。
 
-`hit` 和 `miss` 响应将距离 `cachedAt` 满 1 小时的剩余时间向下取整为秒，再限制在 0 至 300 秒之间。大于 0 时返回 `Cache-Control: public, max-age=<秒>, s-maxage=<秒>`，等于 0 时返回 `Cache-Control: no-cache`。`stale` 响应使用 `Cache-Control: no-store`。
+`200` 响应包含 `Vary: Sec-Fetch-Site, Origin`。`hit` 和 `miss` 响应将距离 `cachedAt` 满 1 小时的剩余时间向下取整为秒，再限制在 0 至 300 秒之间。大于 0 时返回 `Cache-Control: private, max-age=<秒>`，等于 0 时返回 `Cache-Control: no-cache`。`stale` 响应使用 `Cache-Control: no-store`。
 
-### 错误响应
+## 错误响应
 
-```json
-{
-  "error": "rates_unavailable",
-  "message": "Exchange rates are temporarily unavailable."
-}
-```
+所有错误响应均使用 `Cache-Control: no-store`。
 
-当上游请求失败且 KV 无可用回退数据时返回 `503`，并使用 `Cache-Control: no-store`。无效 JSON 或未通过校验的上游响应也视为刷新失败。
+| HTTP 状态 | JSON 响应字段 | 条件 |
+| --- | --- | --- |
+| `400` | `error: "invalid_symbols"`、`message` | `/api/rates` 的 `symbols` 缺失、为空、包含格式错误的代码，或超过 6 个不同的非 USD 代码 |
+| `403` | `error: "forbidden"` | 请求未通过同源检查 |
+| `503` | `error: "rates_unavailable"`、`message` | 上游请求失败（含无效响应），且 KV 无可用回退数据 |
 
 ## 上游与 KV 校验
 

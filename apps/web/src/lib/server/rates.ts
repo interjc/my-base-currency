@@ -1,3 +1,5 @@
+import { MAX_RATE_SYMBOLS } from "../rate-symbols";
+
 export const UPSTREAM_RATES_URL = "https://open.er-api.com/v6/latest/USD";
 export const RATE_CACHE_KEY = "rates:usd:v1";
 export const RATE_FRESHNESS_MS = 60 * 60 * 1_000;
@@ -27,6 +29,44 @@ export interface CachedRateTable {
 
 export interface ExchangeRateResult extends CachedRateTable {
   cacheStatus: "hit" | "miss" | "stale";
+}
+
+export function parseSymbolsParam(value: string | null): string[] | null {
+  if (value === null) return null;
+
+  const symbols = new Set<string>();
+  for (const part of value.split(",")) {
+    const code = part.trim().toUpperCase();
+    if (!/^[A-Z]{3}$/.test(code)) return null;
+    if (code === "USD") continue;
+
+    symbols.add(code);
+    if (symbols.size > MAX_RATE_SYMBOLS) return null;
+  }
+  return [...symbols].sort();
+}
+
+export function selectRates(
+  table: CachedRateTable["rates"],
+  symbols: readonly string[],
+): { rates: CachedRateTable["rates"]; missing: string[] } {
+  const rates: CachedRateTable["rates"] = { USD: 1 };
+  const missing: string[] = [];
+  for (const code of symbols) {
+    if (code === "USD") continue;
+    if (Object.hasOwn(table, code)) {
+      rates[code] = table[code];
+    } else {
+      missing.push(code);
+    }
+  }
+  return { rates, missing };
+}
+
+export function isSameOriginRequest(request: Request): boolean {
+  const origin = request.headers.get("Origin");
+  return request.headers.get("Sec-Fetch-Site") === "same-origin" &&
+    (origin === null || origin === new URL(request.url).origin);
 }
 
 interface GetExchangeRatesOptions {
@@ -107,14 +147,37 @@ export function parseUpstreamRates(value: unknown, cachedAt: number): CachedRate
   return table;
 }
 
-export function rateCacheControl(result: ExchangeRateResult, now: number): string {
+function rateCacheControl(result: ExchangeRateResult, now: number): string {
   if (result.cacheStatus === "stale") {
     return "no-store";
   }
 
   const remaining = Math.floor((result.cachedAt + RATE_FRESHNESS_MS - now) / 1_000);
   const maxAge = Math.min(300, Math.max(0, remaining));
-  return maxAge === 0 ? "no-cache" : `public, max-age=${maxAge}, s-maxage=${maxAge}`;
+  return maxAge === 0 ? "no-cache" : `private, max-age=${maxAge}`;
+}
+
+export function rateResponseHeaders(result: ExchangeRateResult, now: number): HeadersInit {
+  return {
+    "Cache-Control": rateCacheControl(result, now),
+    "Content-Type": "application/json; charset=utf-8",
+    Vary: "Sec-Fetch-Site, Origin",
+  };
+}
+
+export function rateErrorResponse(status: number, error: string, message?: string): Response {
+  return Response.json(message === undefined ? { error } : { error, message }, {
+    status,
+    headers: {
+      "Cache-Control": "no-store",
+      "Content-Type": "application/json; charset=utf-8",
+    },
+  });
+}
+
+export function ratesUnavailableResponse(error: unknown): Response {
+  console.error("Unable to serve exchange rates.", error);
+  return rateErrorResponse(503, "rates_unavailable", "Exchange rates are temporarily unavailable.");
 }
 
 async function readCachedRates(cache: RateCache, now: number): Promise<CachedRateTable | null> {
