@@ -39,12 +39,12 @@ pnpm run deploy:web
 
 | 设置 | 值 |
 | --- | --- |
-| 根目录 | `apps/web` |
-| 构建命令 | `pnpm run build` |
-| 部署命令 | `npx wrangler deploy` |
+| 根目录 | `/`（仓库根目录） |
+| 构建命令 | `pnpm --filter @base-money/web run build` |
+| 部署命令 | `pnpm --filter @base-money/web exec wrangler deploy` |
 | 生产分支 | `main` |
 
-构建镜像没有 nvm，因此不要在 CI 里调用根目录的 `scripts/web/*` 包装脚本；`apps/web` 的 `build` 脚本直接运行 Wrangler 类型生成、`astro check` 和 `astro build`。部署命令也必须在 `apps/web` 内运行，因为 Astro 构建会在这里写入指向 `dist/server/wrangler.json` 的 Wrangler 重定向配置。推送到 `main` 即触发生产部署。
+根目录保持 `/`，这样 Cloudflare 会读取根目录的 `.nvmrc` 安装 Node 24，并按根目录唯一的 lockfile 安装依赖。构建镜像没有 nvm，因此不要在 CI 里调用根目录的 `pnpm run build` 或 `scripts/web/*` 包装脚本，改用上面的 `--filter` 命令：它们直接在 `apps/web` 里运行 Wrangler 类型生成、`astro check`、`astro build` 和 `wrangler deploy`。部署必须在 `apps/web` 内运行，因为 Astro 构建会在这里写入指向 `dist/server/wrangler.json` 的 Wrangler 重定向配置。推送到 `main` 即触发生产部署。修改设置后要新触发一次构建，重试旧构建会沿用旧配置。
 
 如果改用 Cloudflare Dashboard 的 Git 部署，自动创建的资源 ID 不会回写仓库；需要在 Dashboard 查看。若未来增加 staging 环境，必须单独声明它的 `kv_namespaces`，因为绑定不会从顶层配置继承。
 
